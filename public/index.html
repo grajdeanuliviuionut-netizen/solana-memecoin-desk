@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Solana Memecoin Paper Desk</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --card: #1a1d27;
+    --border: #2a2e3a;
+    --text: #e8eaed;
+    --muted: #8b90a0;
+    --green: #22c55e;
+    --red: #ef4444;
+    --accent: #3b82f6;
+    --yellow: #eab308;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 1.5rem;
+    line-height: 1.5;
+  }
+  h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+  .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 1.5rem; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.5rem;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1rem;
+  }
+  .card h2 { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 0.5rem; }
+  .big { font-size: 1.75rem; font-weight: 700; }
+  .positive { color: var(--green); }
+  .negative { color: var(--red); }
+  .neutral { color: var(--yellow); }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  .logs {
+    max-height: 320px;
+    overflow-y: auto;
+    font-family: ui-monospace, monospace;
+    font-size: 0.75rem;
+    background: #12141c;
+    border-radius: 6px;
+    padding: 0.5rem;
+  }
+  .log-entry { padding: 0.2rem 0; border-bottom: 1px solid #222; }
+  .agent { font-weight: 600; }
+  .agent.SCOUT { color: #60a5fa; }
+  .agent.STRATEGIST { color: #a78bfa; }
+  .agent.RISK { color: #fbbf24; }
+  .agent.TRADER { color: #34d399; }
+  .status-dot {
+    display: inline-block;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    margin-right: 0.4rem;
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse { 50% { opacity: 0.4; } }
+  .footer { margin-top: 1rem; font-size: 0.75rem; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+  <h1><span class="status-dot"></span>Solana Memecoin Paper Desk</h1>
+  <div class="sub">Live paper trading · Jupiter Price V3 · Updates every 3s</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Equity / Daily PnL</h2>
+      <div class="big" id="equity">—</div>
+      <div id="dailyPnl" style="margin-top:0.25rem;">—</div>
+    </div>
+    <div class="card">
+      <h2>Win / Loss</h2>
+      <div class="big" id="wl">—</div>
+      <div id="wlRatio" style="margin-top:0.25rem; color:var(--muted);">—</div>
+    </div>
+    <div class="card">
+      <h2>Open Trade</h2>
+      <div id="openTrade">No open position</div>
+    </div>
+    <div class="card">
+      <h2>Current Agent</h2>
+      <div class="big" id="agent">—</div>
+      <div id="briefing" style="margin-top:0.25rem; color:var(--muted); font-size:0.8rem;">—</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Recent Trades</h2>
+      <div id="trades"><em style="color:var(--muted);">None yet</em></div>
+    </div>
+    <div class="card">
+      <h2>Agent Logs</h2>
+      <div class="logs" id="logs"><em style="color:var(--muted);">Waiting for data…</em></div>
+    </div>
+  </div>
+
+  <div class="footer">Paper trading only · No real funds · <span id="updated">—</span></div>
+
+<script>
+async function refresh() {
+  try {
+    const res = await fetch('/api/status');
+    const s = await res.json();
+
+    document.getElementById('equity').textContent = s.equity.toFixed(4) + ' SOL';
+    const pnl = s.dailyPnl;
+    const pnlEl = document.getElementById('dailyPnl');
+    pnlEl.textContent = (pnl >= 0 ? '+' : '') + pnl.toFixed(4) + ' SOL';
+    pnlEl.className = pnl > 0 ? 'positive' : pnl < 0 ? 'negative' : '';
+
+    document.getElementById('wl').textContent = s.wins + 'W / ' + s.losses + 'L';
+    const total = s.wins + s.losses;
+    document.getElementById('wlRatio').textContent = total ? ((s.wins / total) * 100).toFixed(0) + '% win rate' : 'No trades yet';
+
+    const ot = document.getElementById('openTrade');
+    if (s.openTrade) {
+      const t = s.openTrade;
+      const pnlClass = t.currentPnl >= 0 ? 'positive' : 'negative';
+      ot.innerHTML = `<strong>${t.token}</strong> · size ${t.size} SOL<br>
+        Entry: $${t.entryPrice.toFixed(6)}<br>
+        PnL: <span class="${pnlClass}">${t.currentPnl.toFixed(2)}%</span> (peak ${t.peakPnl.toFixed(2)}%)<br>
+        Ticks open: ${t.ticksOpen}`;
+    } else {
+      ot.textContent = 'No open position';
+    }
+
+    document.getElementById('agent').textContent = s.currentAgent || '—';
+    document.getElementById('briefing').textContent = s.chiefBriefing || '';
+
+    const tradesEl = document.getElementById('trades');
+    if (s.recentTrades && s.recentTrades.length) {
+      let html = '<table><tr><th>Token</th><th>PnL</th><th>SOL</th><th>Reason</th></tr>';
+      s.recentTrades.forEach(tr => {
+        const cls = tr.pnlPct >= 0 ? 'positive' : 'negative';
+        html += `<tr><td>${tr.token}</td><td class="${cls}">${tr.pnlPct.toFixed(2)}%</td><td class="${cls}">${tr.sol.toFixed(4)}</td><td>${tr.reason}</td></tr>`;
+      });
+      html += '</table>';
+      tradesEl.innerHTML = html;
+    } else {
+      tradesEl.innerHTML = '<em style="color:var(--muted);">None yet</em>';
+    }
+
+    const logsEl = document.getElementById('logs');
+    if (s.agentLogs && s.agentLogs.length) {
+      logsEl.innerHTML = s.agentLogs.map(l =>
+        `<div class="log-entry"><span style="color:var(--muted);">${l.time}</span> <span class="agent ${l.agent}">${l.agent}</span> ${l.message}</div>`
+      ).join('');
+    }
+
+    document.getElementById('updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
