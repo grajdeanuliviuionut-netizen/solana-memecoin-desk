@@ -40,7 +40,7 @@ class Desk {
     if (!state.tuner.overrides) state.tuner.overrides = {};
     if (!Array.isArray(state.tuner.history)) state.tuner.history = [];
     if (!state.tuner.byStrategy) state.tuner.byStrategy = {};
-    for (const k of ['strategyRisk', 'signals', 'freshWatch', 'ranges']) if (!state[k] || typeof state[k] !== 'object') state[k] = {};
+    for (const k of ['strategyRisk', 'signals', 'freshWatch', 'ranges', 'rangeOwn']) if (!state[k] || typeof state[k] !== 'object') state[k] = {};
     if (!Array.isArray(state.signalsHourly)) state.signalsHourly = [];
     tuner.applyOverrides(CONFIG.entry, state.tuner.overrides, CONFIG.tuner.knobs);
     for (const [k, knobs] of Object.entries(CONFIG.tuner.strategyKnobs || {})) {
@@ -261,6 +261,8 @@ class Desk {
       if (!(m.liquidityUsd >= rc.minLiquidityUsd)) continue;
       const r = s.ranges[mint];
       if (r && now - (r.triedAt || r.at) < rc.rangeRefreshMin * MIN) continue;
+      const own = s.rangeOwn[mint] || [];
+      if (own.length && now - own[0][0] >= 24 * 60 * MIN) continue; // own buckets already cover 24 h
       need.push({ mint, at: r ? (r.triedAt || r.at) : 0 });
     }
     need.sort((a, b) => a.at - b.at || a.mint.localeCompare(b.mint));
@@ -275,16 +277,33 @@ class Desk {
       if (r) { Object.assign(s.ranges[mint], r, { at: now, candles: list.length, pool: m.pairAddress }); done++; }
     }
     for (const mint of Object.keys(s.ranges)) if (!s.watchlist[mint]) delete s.ranges[mint];
+    for (const mint of Object.keys(s.rangeOwn)) if (!s.watchlist[mint]) delete s.rangeOwn[mint];
     return done;
   }
 
-  // 24h range for the RANGE check: GT candles + own samples (last 3 h) + current price
+  // Own hourly high/low buckets from the 1-min samples (kept 25 h) – a 24h range that needs no GeckoTerminal call.
+  noteOwnRange(mint, now, price) {
+    const s = this.state;
+    const own = s.rangeOwn[mint] || (s.rangeOwn[mint] = []);
+    const hour = Math.floor(now / (60 * MIN)) * 60 * MIN;
+    const last = own[own.length - 1];
+    if (last && last[0] === hour) { last[1] = Math.max(last[1], price); last[2] = Math.min(last[2], price); } else own.push([hour, price, price]);
+    while (own.length && own[0][0] < now - 25 * 60 * MIN) own.shift();
+  }
+
+  // 24h range for the RANGE check: GeckoTerminal hourly candles (if fetched in the last 6 h) merged with the desk's
+  // own hourly buckets and samples; or own buckets alone once they cover >= 20 h. Otherwise no range (no trade).
   rangeFor(mint, now = Date.now()) {
-    const r = this.state.ranges[mint];
-    if (!r || !Number.isFinite(r.high) || !Number.isFinite(r.low)) return null;
-    if (now - r.at > 3 * CONFIG.strategies.range.rangeRefreshMin * MIN) return null; // too old
-    const own = (this.state.history[mint] || []).map((x) => x[1]);
-    return { high: Math.max(r.high, ...own), low: Math.min(r.low, ...own), at: r.at };
+    const s = this.state; const rc = CONFIG.strategies.range;
+    const r = s.ranges[mint];
+    const own = (s.rangeOwn[mint] || []).filter((b) => b[0] >= now - 24 * 60 * MIN);
+    const samples = (s.history[mint] || []).map((x) => x[1]);
+    const ownHi = Math.max(...own.map((b) => b[1]), ...samples); const ownLo = Math.min(...own.map((b) => b[2]), ...samples);
+    const gtOk = r && Number.isFinite(r.high) && Number.isFinite(r.low) && now - r.at <= (rc.gtRangeMaxAgeMin || 360) * MIN;
+    if (gtOk) return { high: Math.max(r.high, ownHi), low: Math.min(r.low, ownLo), at: r.at, source: 'geckoterminal+own' };
+    const covered = own.length ? (now - own[0][0]) / (60 * MIN) : 0;
+    if (covered >= (rc.ownRangeMinHours || 20) && Number.isFinite(ownHi) && Number.isFinite(ownLo)) return { high: ownHi, low: ownLo, at: now, source: 'own' };
+    return null;
   }
 
   // ---------- MARKET ----------
@@ -333,6 +352,7 @@ class Desk {
           s.market[mint] = snap;
           if (s.watchlist[mint] && snap.symbol) s.watchlist[mint].symbol = snap.symbol;
           if (Number.isFinite(snap.priceNative) && snap.priceNative > 0) {
+            if (s.watchlist[mint] && snap.liquidityUsd >= (CONFIG.strategies.range.ownRangeMinLiquidityUsd || 0)) this.noteOwnRange(mint, now, snap.priceNative);
             const h = s.history[mint] || (s.history[mint] = []);
             const last = h[h.length - 1];
             if (!last || now - last[0] >= cfg.minSampleGapMs) h.push([now, snap.priceNative]);
@@ -778,6 +798,7 @@ class Desk {
           if ((t.partials || []).length) legPct = S.restLegPct(t, sol);
         } else {
           t.quoteFailures = (t.quoteFailures || 0) + 1;
+          t.lastQuoteError = res.error || 'no outAmount';
           this.say('EXECUTOR', `Sell quote for ${t.symbol} failed (${t.quoteFailures}/${CONFIG.exits.maxQuoteFailures}): ${res.error || 'no outAmount'}`, null, 'error');
         }
         const ex = this.decideExitFor(t, pnlPct, legPct, now);
@@ -840,6 +861,12 @@ class Desk {
 
   paperSell(t, ex, now) {
     const s = this.state; const fee = CONFIG.paper.networkFeeSolPerSwap;
+    // QUOTE_FAILED because Jupiter finds NO ROUTE (liquidity gone, e.g. a pulled pool): the rest can't be sold, so it is
+    // booked at 0 SOL. Other quote failures still close at the last good quote.
+    if (ex.reason === 'QUOTE_FAILED' && !t.legacy && CONFIG.exits.noRouteBooksZero && /no route|NO_ROUTES/i.test(t.lastQuoteError || '')) {
+      t.lastQuoteSol = 0;
+      ex = Object.assign({}, ex, { note: `${ex.note.replace(' – closing at last good quote', '')} – Jupiter finds no route (liquidity gone): the rest is booked at 0 SOL` });
+    }
     const p = S.tradePnl(t, t.lastQuoteSol, fee); // fresh quote (or last good quote for QUOTE_FAILED) + any partial sells
     const exitSol = p.backSol; // all SOL back from the sell quote(s)
     const closed = Object.assign({}, t, { closedAt: now, exitSol, feesSol: p.feesSol, pnlSol: p.pnlSol, pnlPct: p.pnlPct, exitReason: ex.reason, exitNote: ex.note });

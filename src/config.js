@@ -176,7 +176,8 @@ const CONFIG = {
     bounceCheckMin: 30,     // after 30 min...
     bounceMinPct: 0.5,      // ...sell if P&L is below +0.5%
     maxHoldMin: 60,         // hard limit
-    maxQuoteFailures: 6     // close at last good quote after 6 failed sell quotes in a row
+    maxQuoteFailures: 6,    // close at last good quote after 6 failed sell quotes in a row...
+    noRouteBooksZero: true  // ...but if Jupiter says "No routes found" (liquidity gone), the rest is booked at 0 SOL (test strategies)
   },
 
   risk: {
@@ -279,6 +280,9 @@ const CONFIG = {
       rangeUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/hour?aggregate=1&limit=24&currency=token&token={mint}',
       rangeRefreshMin: 45,
       rangeFetchPerTick: 1,
+      gtRangeMaxAgeMin: 360,      // a GT range older than 6 h is not used (own buckets cover the gap meanwhile)
+      ownRangeMinHours: 20,       // own hourly buckets alone are used once they cover >= 20 h (GT 429s on Railway)
+      ownRangeMinLiquidityUsd: 500000, // keep own hourly buckets for coins at least this liquid
       // "5-min candle turns up": built from the desk's own 1-min samples. Latest candle = samples in the last
       // 5 min (+ current price), previous candle = the 5 min before. Turns up = close > open AND close > previous
       // close AND DexScreener m5 > 0.
