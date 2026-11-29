@@ -19,7 +19,8 @@ const CONFIG = {
     discoveryEveryMs: 15 * 60 * 1000, // Scout: GeckoTerminal discovery (15 min, to stay under GT's rate limit)
     marketEveryMs: 60 * 1000,         // Market Data: DexScreener snapshot + 1-min price sample
     markEveryMs: 15 * 1000,           // Exit Monitor: fresh Jupiter sell quote per open trade
-    reviewCheckEveryMs: 60 * 1000     // how often we check whether the UTC day rolled over
+    reviewCheckEveryMs: 60 * 1000,    // how often we check whether the UTC day rolled over
+    tunerEveryMs: 60 * 60 * 1000      // TUNER: review entry knobs once an hour
   },
 
   http: {
@@ -32,7 +33,8 @@ const CONFIG = {
       'api.dexscreener.com': 250,
       'api.rugcheck.xyz': 1000,
       'lite-api.jup.ag': 250,
-      'api.x.ai': 0
+      'api.x.ai': 0,
+      'api.mainnet-beta.solana.com': 200
     }
   },
 
@@ -138,7 +140,8 @@ const CONFIG = {
     holderListLength: 20,          // holders kept from the report so pools can be skipped and the next ones counted
     // RugCheck knownAccounts types (substring, case-insensitive) that are NOT real holders
     excludeKnownTypes: ['AMM', 'POOL', 'LIQUIDITY', 'EXCHANGE', 'CEX', 'DEX'],
-    cacheMinutes: 30
+    cacheMinutes: 30,
+    rpcUrl: process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com'
   },
 
   cost: {
@@ -178,6 +181,28 @@ const CONFIG = {
     model: process.env.XAI_MODEL || 'grok-4-fast-non-reasoning',
     dailyCallCap: 100,
     timeoutMs: 15000
+  },
+
+
+  tuner: {
+    enabled: true,
+    noBuyHours: 3,              // loosen one step if no paper buy in this many hours
+    tightenAfterTrades: 10,     // look at this many most recent closed trades
+    tightenIfAvgPctBelow: 0,    // tighten one step if their average after-cost % is below this
+    // Each hour, every listed knob moves one step. loosen:'down' means smaller is looser.
+    // min = loosest allowed for 'down' knobs, tightest allowed for 'up' knobs (momentum h1 max).
+    // max = tightest allowed for 'down' knobs, loosest allowed for 'up' knobs.
+    // The TUNER never touches cost cap, risk, safety, trade size or paper mode.
+    knobs: [
+      { path: 'minLiquidityUsd',    step: 10000, min: 40000,  max: 150000, loosen: 'down', integer: true },
+      { path: 'minVolume24hUsd',    step: 25000, min: 75000,  max: 500000, loosen: 'down', integer: true },
+      { path: 'pullbackMinPct',     step: 0.5,   min: 3,      max: 8,      loosen: 'down' },
+      { path: 'minM5Pct',           step: 0.05,  min: 0.15,   max: 0.5,    loosen: 'down' },
+      { path: 'minBuySellRatio5m',  step: 0.05,  min: 1.05,   max: 1.3,    loosen: 'down' },
+      { path: 'minVolume5mUsd',     step: 100,   min: 200,    max: 2000,   loosen: 'down', integer: true },
+      { path: 'momentum.h1MinPct',  step: 0.25,  min: 0.5,    max: 3,      loosen: 'down' },
+      { path: 'momentum.h1MaxPct',  step: 1,     min: 8,      max: 15,     loosen: 'up' }
+    ]
   },
 
   review: {
