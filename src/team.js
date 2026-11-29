@@ -5,20 +5,20 @@
  * only for QUOTES (GET /swap/v1/quote), which is how real costs are measured.
  */
 const { CONFIG, SOL_MINT } = require('./config');
-const { fetchJson, sourceStatus } = require('./http');
+const { fetchJson, sourceStatus, rateLine, isBackingOff } = require('./http');
 const store = require('./store');
 const R = require('./rules');
-const { computeStats, performanceReview } = require('./stats');
+const { computeStats, statsByStrategy, performanceReview } = require('./stats');
 const { chiefSecondOpinion } = require('./ai');
 
 const MIN = 60 * 1000;
 
 const ROSTER = {
   CHIEF:       { title: 'Chief', job: 'Receives every report, has the final say on each buy (only if every required agent approved). Optional AI second opinion that can only block.' },
-  SCOUT:       { title: 'Scout (discovery)', job: 'Every 10 min pulls GeckoTerminal trending + top-volume pools, keeps a watch list of up to 200 base-token mints, drops coins unseen for 6 h.' },
+  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min pulls GeckoTerminal trending + top-volume pools (3 pages), keeps a watch list of up to 200 base-token mints, drops coins unseen for 6 h.' },
   MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
-  TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the strong-trend rules (h24, h6, above price 3 h ago).' },
-  BOUNCE:      { title: 'Pullback & Bounce Detector', job: 'For uptrending coins: is price 8-20% under its 2-h high with h1 -15..-4%, and are buyers back (m5, buy/sell ratio, 5-min volume, off the 15-min low)?' },
+  TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
+  BOUNCE:      { title: 'Pullback & Bounce Detector', job: 'For uptrending coins, either a 4-16% pullback with a bounce, or a momentum-continuation setup near the 2-h highs. Tags the strategy on the trade.' },
   RISK:        { title: 'Risk Manager', job: 'Coin hygiene (12 h re-trade, 3 d after stop loss) and account limits (max open, SOL in trades, daily loss, loss-streak pause, REVIEW NEEDED balance).' },
   SAFETY:      { title: 'Safety Officer', job: 'RugCheck report: mint & freeze authority revoked, not rugged, top-10 holders <= 35%.' },
   COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for 0.1 SOL then sell quote for those tokens; vetoes if the round trip costs > 1.2%.' },
@@ -104,7 +104,8 @@ class Desk {
       const now = Date.now();
       let fetched = 0; let failed = 0; let seen = 0; let added = 0; let skipped = 0;
       for (const url of urls) {
-        const res = await fetchJson(url, { waitOnBackoff: true }); // helper enforces the 2.5 s GeckoTerminal gap and the 60 s 429 back-off
+        if (isBackingOff('api.geckoterminal.com')) { failed++; this.say('SCOUT', 'Skipping a GeckoTerminal call – host is backing off after HTTP 429.', rateLine('api.geckoterminal.com'), 'error'); continue; }
+        const res = await fetchJson(url); // 4 s shared GT gap; fail fast on 429 (retry next cycle)
         if (!res.ok || !res.data || !Array.isArray(res.data.data)) { failed++; this.say('SCOUT', `GeckoTerminal call failed: ${res.error || 'bad payload'}`, { url: url.replace('https://api.geckoterminal.com/api/v2', '') }, 'error'); continue; }
         fetched++;
         for (const pool of res.data.data) {
@@ -140,6 +141,8 @@ class Desk {
       if (failed === urls.length) this.agentError('SCOUT', 'all GeckoTerminal calls failed');
       this.say('SCOUT', `Discovery done: ${fetched}/${urls.length} GeckoTerminal calls ok, ${seen} pools seen, ${added} new coins, ${dropped} dropped, ${skipped} SOL/stable/LST skipped. Watch list: ${size}.`,
         { calls: urls.length, ok: fetched, failed, added, dropped, watchlist: size }, 'report', 'CHIEF');
+      const gt = rateLine('api.geckoterminal.com');
+      console.log(`[gt] discovery ok=${gt.ok} fail=${gt.fail} gapMs=${gt.gapMs} backingOff=${gt.backingOff} backoffMsLeft=${gt.backoffMsLeft} lastError=${gt.lastError || 'none'}`);
       this.save();
     } catch (e) {
       this.agentError('SCOUT', e.message);
@@ -222,6 +225,11 @@ class Desk {
   async backfillHistory() {
     const bf = CONFIG.historyBackfill; const s = this.state;
     if (!bf.enabled) return;
+    if (bf.skipWhenBackingOff && isBackingOff('api.geckoterminal.com')) {
+      const gt = rateLine('api.geckoterminal.com');
+      console.log(`[gt] backfill skipped (backing off) backoffMsLeft=${gt.backoffMsLeft}`);
+      return;
+    }
     const now = Date.now();
     const need = [];
     for (const [mint, m] of Object.entries(s.market)) {
@@ -230,7 +238,7 @@ class Desk {
       if (!u.pass || !(m.h24 >= CONFIG.entry.minH24Pct) || !(m.h6 >= CONFIG.entry.minH6Pct)) continue;
       if (R.coverageMin(s.history[mint], now, (CONFIG.entry.trendLookbackMin + 5) * MIN) >= CONFIG.entry.trendLookbackMin - CONFIG.entry.lookbackToleranceMin) continue;
       const w = s.watchlist[mint];
-      if (w && w.backfillTriedAt && now - w.backfillTriedAt < 30 * MIN) continue;
+      if (w && w.backfillTriedAt && now - w.backfillTriedAt < (bf.retryAfterMs || 90 * MIN)) continue;
       need.push(mint);
     }
     need.sort();
@@ -248,6 +256,10 @@ class Desk {
         .sort((a, b) => a[0] - b[0]);
       s.history[mint] = add.concat(h);
       done++;
+    }
+    if (done || need.length) {
+      const gt = rateLine('api.geckoterminal.com');
+      console.log(`[gt] backfill done=${done} waiting=${Math.max(0, need.length - done)} ok=${gt.ok} fail=${gt.fail} backingOff=${gt.backingOff}`);
     }
     if (done) {
       this.say('MARKET', `Backfilled 3-h price history for ${done} uptrending coin(s) from GeckoTerminal 1-min candles (SOL-priced).`, { coins: done, waiting: Math.max(0, need.length - done) }, 'report');
@@ -275,18 +287,27 @@ class Desk {
       { universe: universe.length, uptrend: trending.length, rejectedBy: trendVetoReasons }, 'report', 'CHIEF');
 
     this.agent('BOUNCE', { status: 'working', lastRunAt: new Date().toISOString() });
-    const candidates = []; let inPullback = 0; const bounceVeto = {};
+    const candidates = []; let inPullback = 0; let momentumN = 0; const bounceVeto = {};
     for (const c of trending) {
       const m = s.market[c.mint];
       const pb = R.checkPullback(m, s.history[c.mint], CONFIG.entry, now);
-      if (!pb.pass) { const k = pb.reason.split(' ')[0]; bounceVeto[k] = (bounceVeto[k] || 0) + 1; continue; }
-      inPullback++;
-      const bo = R.checkBounce(m, s.history[c.mint], CONFIG.entry, now);
-      if (!bo.pass) { const k = 'no-bounce:' + bo.reason.split(' ')[0]; bounceVeto[k] = (bounceVeto[k] || 0) + 1; continue; }
-      candidates.push(Object.assign(c, { pullback: pb, bounce: bo }));
+      const bo = pb.pass ? R.checkBounce(m, s.history[c.mint], CONFIG.entry, now) : { pass: false, reason: pb.reason, numbers: pb.numbers };
+      if (pb.pass) inPullback++;
+      if (pb.pass && bo.pass) {
+        candidates.push(Object.assign(c, { strategy: 'pullback', pullback: pb, bounce: bo, momentum: null }));
+        continue;
+      }
+      const mo = R.checkMomentum(m, s.history[c.mint], CONFIG.entry, now);
+      if (mo.pass) {
+        momentumN++;
+        candidates.push(Object.assign(c, { strategy: 'momentum', pullback: pb, bounce: { pass: true, reason: mo.reason, numbers: mo.numbers }, momentum: mo }));
+        continue;
+      }
+      const k = !pb.pass ? pb.reason.split(' ')[0] : ('no-bounce:' + bo.reason.split(' ')[0]);
+      bounceVeto[k] = (bounceVeto[k] || 0) + 1;
     }
     this.agent('BOUNCE', { status: 'idle', runs: s.agents.BOUNCE.runs + 1 });
-    this.say('BOUNCE', `${inPullback} uptrending coin(s) in an 8-20% pullback, ${candidates.length} showing a bounce.`, { inPullback, bouncing: candidates.length, rejectedBy: bounceVeto }, 'report', 'CHIEF');
+    this.say('BOUNCE', `${inPullback} uptrending coin(s) in a pullback, ${candidates.length - momentumN} bouncing, ${momentumN} momentum continuation.`, { inPullback, bouncing: candidates.length - momentumN, momentum: momentumN, rejectedBy: bounceVeto }, 'report', 'CHIEF');
     this.save();
 
     // deterministic order: deepest liquidity first
@@ -299,7 +320,7 @@ class Desk {
     this.scanPass = null;
     // ONE log line per scan
     const watched = Object.keys(s.watchlist).length;
-    console.log(`[scan] ${new Date().toISOString()} watched=${watched} universe=${universe.length} TREND_pass=${trending.length} BOUNCE_pass=${candidates.length} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL`);
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${candidates.length - momentumN} MOMENTUM_pass=${momentumN} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL`);
   }
 
   async chiefConsider(c) {
@@ -317,7 +338,7 @@ class Desk {
     };
     try {
       this.agent('CHIEF', { status: 'working', lastRunAt: new Date().toISOString() });
-      this.say('CHIEF', `Candidate ${sym} (${c.mint.slice(0, 6)}…) passed trend + bounce scans. Collecting reports.`, { mint: c.mint, price: m.priceNative, liquidityUsd: m.liquidityUsd }, 'info');
+      this.say('CHIEF', `Candidate ${sym} (${c.mint.slice(0, 6)}…) passed trend + ${(c.strategy || 'pullback')} scans. Collecting reports.`, { mint: c.mint, price: m.priceNative, liquidityUsd: m.liquidityUsd }, 'info');
       let ok = add('TREND', { pass: true, reason: `${c.universe.reason}; ${c.trend.reason}`, numbers: Object.assign({}, c.universe.numbers, c.trend.numbers) });
       ok = ok && add('BOUNCE', { pass: true, reason: `${c.pullback.reason}; ${c.bounce.reason}`, numbers: Object.assign({}, c.pullback.numbers, c.bounce.numbers) });
 
@@ -459,10 +480,12 @@ class Desk {
       mint: c.mint, symbol: m.symbol, pairAddress: m.pairAddress,
       openedAt: now, sizeSol: size, buyFeeSol: fee,
       tokensRaw: String(buyQuote.outAmount),
+      strategy: c.strategy || 'pullback',
       entry: {
         priceNative: m.priceNative, liquidityUsd: m.liquidityUsd, volume24h: m.volume24h, h24: m.h24, h6: m.h6, h1: m.h1, m5: m.m5,
-        vs3hPct: c.trend.numbers.vs3hPct, pullbackPct: c.pullback.numbers.pullbackPct, high2h: c.pullback.numbers.high2h,
-        aboveLow15mPct: c.bounce.numbers.aboveLow15mPct, buys5m: m.buys5m, sells5m: m.sells5m, volume5m: m.volume5m,
+        strategy: c.strategy || 'pullback',
+        vs3hPct: c.trend.numbers.vs3hPct, pullbackPct: (c.pullback && c.pullback.numbers && c.pullback.numbers.pullbackPct) || (c.momentum && c.momentum.numbers && c.momentum.numbers.pullbackPct), high2h: c.pullback && c.pullback.numbers && c.pullback.numbers.high2h,
+        aboveLow15mPct: (c.bounce && c.bounce.numbers && c.bounce.numbers.aboveLow15mPct) || (c.momentum && c.momentum.numbers && c.momentum.numbers.aboveLow15mPct), buys5m: m.buys5m, sells5m: m.sells5m, volume5m: m.volume5m,
         top10HolderPct: safety && safety.numbers.top10HolderPct, top10RawPct: safety && safety.numbers.top10RawPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct,
         firstQuoteTokens: reQuote && reQuote.firstTokens, reQuoteDiffPct: reQuote && reQuote.diffPct,
         allInCostPct: cost && cost.numbers.allInCostPct, ageDays: c.universe.numbers.ageDays, priceImpactPct: buyQuote.priceImpactPct
@@ -477,7 +500,7 @@ class Desk {
     s.openTrades.push(trade);
     s.coinMemory[c.mint] = Object.assign(s.coinMemory[c.mint] || {}, { lastTradeAt: now });
     this.agent('EXECUTOR', { lastRunAt: new Date().toISOString() });
-    this.say('EXECUTOR', `PAPER BUY ${m.symbol}: 0.1 SOL -> ${trade.tokensRaw} raw tokens (second Jupiter quote), fee ${fee} SOL. Immediate after-cost P&L ${R.r2(pnl.pnlPct)}%.`,
+    this.say('EXECUTOR', `PAPER BUY ${m.symbol} [${trade.strategy}]: 0.1 SOL -> ${trade.tokensRaw} raw tokens (second Jupiter quote), fee ${fee} SOL. Immediate after-cost P&L ${R.r2(pnl.pnlPct)}%.`,
       { tokensRaw: trade.tokensRaw, roundTripCostPct: trade.entry.roundTripCostPct, open: s.openTrades.length }, 'executed');
     this.save();
   }
@@ -593,13 +616,17 @@ class Desk {
         id: t.id, coin: t.symbol, mint: t.mint, openedAt: new Date(t.openedAt).toISOString(), minutesHeld: R.r2((now - t.openedAt) / MIN),
         sizeSol: t.sizeSol, liveSellQuoteSol: R.r4(t.lastQuoteSol), lastQuoteAt: new Date(t.lastQuoteAt).toISOString(),
         pnlSol: R.r4(t.pnlSol), pnlPct: R.r2(t.pnlPct), peakPnlPct: R.r2(t.peakPnlPct), quoteFailures: t.quoteFailures,
-        roundTripCostPct: t.entry.roundTripCostPct, approvedBy: t.approvedBy
+        roundTripCostPct: t.entry && t.entry.roundTripCostPct, strategy: t.strategy || (t.entry && t.entry.strategy) || 'pullback', approvedBy: t.approvedBy
       })),
       teamChat: s.chat.slice(-CONFIG.team.chatShow).reverse(),
       agents: Object.values(s.agents),
       stats: {
         today: computeStats(s.closedTrades.filter((t) => store.utcDay(t.closedAt) === today)),
-        allTime: computeStats(s.closedTrades)
+        allTime: computeStats(s.closedTrades),
+        byStrategy: {
+          today: statsByStrategy(s.closedTrades.filter((t) => store.utcDay(t.closedAt) === today)),
+          allTime: statsByStrategy(s.closedTrades)
+        }
       },
       recentDecisions: s.decisions.slice(-10).reverse(),
       vetoCounts: s.vetoCounts,

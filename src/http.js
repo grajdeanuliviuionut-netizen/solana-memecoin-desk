@@ -123,4 +123,24 @@ function sourceStatus() {
 
 function _resetForTests() { hostState.clear(); }
 
-module.exports = { fetchJson, sourceStatus, setSourceListener, _resetForTests };
+function rateLine(host) {
+  const s = hs(host);
+  const windowMs = 60 * 1000;
+  return {
+    host,
+    ok: s.ok,
+    fail: s.fail,
+    lastError: s.lastError,
+    backingOff: Date.now() < s.backoffUntil,
+    backoffMsLeft: Math.max(0, s.backoffUntil - Date.now()),
+    gapMs: (CONFIG.http.hostGapMs || {})[host] || 0
+  };
+}
+
+function isBackingOff(urlOrHost) {
+  const host = urlOrHost.includes('://') ? hostOf(urlOrHost) : urlOrHost;
+  return Date.now() < hs(host).backoffUntil;
+}
+
+module.exports = { fetchJson, sourceStatus, setSourceListener, rateLine, isBackingOff, _resetForTests };
+

@@ -16,7 +16,7 @@ const CONFIG = {
   },
 
   schedule: {
-    discoveryEveryMs: 10 * 60 * 1000, // Scout: GeckoTerminal discovery
+    discoveryEveryMs: 15 * 60 * 1000, // Scout: GeckoTerminal discovery (15 min, to stay under GT's rate limit)
     marketEveryMs: 60 * 1000,         // Market Data: DexScreener snapshot + 1-min price sample
     markEveryMs: 15 * 1000,           // Exit Monitor: fresh Jupiter sell quote per open trade
     reviewCheckEveryMs: 60 * 1000     // how often we check whether the UTC day rolled over
@@ -28,7 +28,7 @@ const CONFIG = {
     retryDelayMs: 1000,
     backoff429Ms: 60000,  // after HTTP 429, pause that host for 60 s
     hostGapMs: {          // minimum gap between calls to the same host
-      'api.geckoterminal.com': 2500,
+      'api.geckoterminal.com': 4000, // 4 s between GT calls; shared by discovery and backfill
       'api.dexscreener.com': 250,
       'api.rugcheck.xyz': 1000,
       'lite-api.jup.ag': 250,
@@ -39,7 +39,7 @@ const CONFIG = {
   discovery: {
     trendingUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=24h',
     poolsUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/pools?page={page}&sort=h24_volume_usd_desc',
-    poolsPages: 5,
+    poolsPages: 3, // trending + 3 volume pages (was 5; 6 GT calls/cycle was tripping 429s)
     maxWatchlist: 200,
     dropAfterMs: 6 * 60 * 60 * 1000, // drop coins not seen for 6 hours
     // SOL, stablecoins and liquid-staking tokens are never watched
@@ -80,37 +80,52 @@ const CONFIG = {
   historyBackfill: {
     enabled: true,
     url: 'https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/minute?aggregate=1&limit=200&currency=token&token={mint}',
-    maxPerTick: 4 // GeckoTerminal calls per market tick (each waits 2.5 s)
+    maxPerTick: 1, // at most one GT candle call per market tick
+    retryAfterMs: 90 * 60 * 1000, // don't retry a failed/ok backfill for 90 min
+    skipWhenBackingOff: true
   },
 
   entry: {
     // Universe
-    minLiquidityUsd: 150000,
+    minLiquidityUsd: 60000,
     maxLiquidityUsd: 3000000,
-    minAgeDays: 3,
-    minVolume24hUsd: 500000,
-    // Strong trend
-    minH24Pct: 15,
+    minAgeDays: 1,
+    minVolume24hUsd: 150000,
+    // Trend (h24 / h6 only — do not require a 2h/3h lookback price)
+    minH24Pct: 5,
     minH6Pct: 0,
-    requireAbovePrice3hAgo: true,
-    trendLookbackMin: 180,
-    lookbackToleranceMin: 10,   // a sample within ±10 min of "3 h ago" counts
+    requireAbovePrice3hAgo: false,
+    trendLookbackMin: 120,
+    lookbackToleranceMin: 15,
     // Pullback
-    pullbackMinPct: 8,
-    pullbackMaxPct: 20,
+    pullbackMinPct: 4,
+    pullbackMaxPct: 16,
     highWindowMin: 120,
-    minHistoryForHighMin: 110,  // need at least this much history inside the 2-h window
-    h1MinPct: -15,
-    h1MaxPct: -4,
+    minHistoryForHighMin: 45,  // need at least this much history inside the 2-h window
+    h1MinPct: -10,
+    h1MaxPct: -1.5,
     // Bounce
-    minM5Pct: 0.5,
-    minBuySellRatio5m: 1.3,
-    minVolume5mUsd: 2000,
-    minAboveLow15mPct: 1.5,
+    minM5Pct: 0.3,
+    minBuySellRatio5m: 1.15,
+    minVolume5mUsd: 400,
+    minAboveLow15mPct: 0.8,
     lowWindowMin: 15,
     // Hygiene
-    retradeCooldownHours: 12,
-    stopLossCooldownDays: 3
+    retradeCooldownHours: 6,
+    stopLossCooldownDays: 3,
+    // Second entry type: momentum continuation (buy strength near the highs of an uptrend)
+    momentum: {
+      enabled: true,
+      maxPullbackPct: 4,         // still within 4% of the 2-h high (not a pullback)
+      minHistoryMin: 45,
+      highWindowMin: 120,
+      h1MinPct: 1.5,
+      h1MaxPct: 10,              // reject vertical hour-pumps
+      minM5Pct: 0.4,
+      minBuySellRatio5m: 1.15,
+      minVolume5mUsd: 1000,      // stricter than pullback: buying highs needs more size
+      minAboveLow15mPct: 0.5
+    }
   },
 
   safety: {
@@ -129,20 +144,20 @@ const CONFIG = {
   cost: {
     quoteUrl: 'https://lite-api.jup.ag/swap/v1/quote?inputMint={in}&outputMint={out}&amount={amount}&slippageBps={slippage}',
     slippageBps: 150,
-    maxRoundTripPct: 1.2,                 // skip if quote round trip loses more than this
+    maxRoundTripPct: 0.8,                 // skip if quote round trip loses more than this
     includeNetworkFeesInRoundTrip: false, // false = gate on Jupiter quotes only (fees still charged on every trade)
     reQuoteDelayMs: 5000,                 // after the Chief approves, wait this long, then fetch a 2nd buy quote for the entry
     maxReQuoteTokenLossPct: 1             // cancel the buy if the 2nd quote gives more than 1% fewer tokens
   },
 
   exits: {
-    takeProfitPct: 7,
-    stopLossPct: -5,
-    lockArmPct: 4,          // once +4% was reached...
-    lockFloorPct: 1,        // ...never close below +1% (sell when P&L falls to +1%)
-    bounceCheckMin: 45,     // after 45 min...
-    bounceMinPct: 1,        // ...sell if P&L is below +1%
-    maxHoldMin: 90,         // hard limit
+    takeProfitPct: 4,
+    stopLossPct: -3.5,
+    lockArmPct: 2.5,        // once +2.5% was reached...
+    lockFloorPct: 0.5,      // ...never close below +0.5%
+    bounceCheckMin: 30,     // after 30 min...
+    bounceMinPct: 0.5,      // ...sell if P&L is below +0.5%
+    maxHoldMin: 60,         // hard limit
     maxQuoteFailures: 6     // close at last good quote after 6 failed sell quotes in a row
   },
 

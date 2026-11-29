@@ -96,6 +96,32 @@ function checkBounce(m, history, cfg, now) {
   return { pass: true, reason: `bounce: m5 +${m.m5}%, buys/sells ${numbers.buySellRatio5m}x, +${r2(abovePct)}% off 15-min low`, numbers };
 }
 
+// ---------- 4b. Momentum continuation (same universe + trend; near the highs, buyers still in) ----------
+function checkMomentum(m, history, cfg, now) {
+  const mo = cfg.momentum;
+  if (!mo || !mo.enabled) return { pass: false, reason: 'momentum strategy disabled', numbers: {} };
+  const cover = coverageMin(history, now, (mo.highWindowMin || cfg.highWindowMin) * MIN);
+  const high = windowHigh(history, now, (mo.highWindowMin || cfg.highWindowMin) * MIN, m.priceNative);
+  const pullbackPct = isNum(high) && isNum(m.priceNative) && high > 0 ? (1 - m.priceNative / high) * 100 : null;
+  const low15 = windowLow(history, now, (cfg.lowWindowMin || 15) * MIN, m.priceNative);
+  const abovePct = isNum(low15) && low15 > 0 && isNum(m.priceNative) ? (m.priceNative / low15 - 1) * 100 : null;
+  const ratio = isNum(m.buys5m) && isNum(m.sells5m) ? (m.sells5m > 0 ? m.buys5m / m.sells5m : (m.buys5m > 0 ? Infinity : 0)) : null;
+  const numbers = { pullbackPct: r2(pullbackPct), h1: m.h1, m5: m.m5, buySellRatio5m: ratio === Infinity ? 'inf' : r2(ratio), volume5mUsd: r2(m.volume5m), aboveLow15mPct: r2(abovePct), historyMin: r2(cover) };
+  if (cover < mo.minHistoryMin) return { pass: false, reason: `only ${Math.round(cover)} min of history (< ${mo.minHistoryMin})`, numbers };
+  if (!isNum(pullbackPct)) return { pass: false, reason: 'price missing', numbers };
+  if (pullbackPct > mo.maxPullbackPct) return { pass: false, reason: `momentum: ${r2(pullbackPct)}% off 2h high (> ${mo.maxPullbackPct}%)`, numbers };
+  if (!isNum(m.h1)) return { pass: false, reason: 'h1 change missing', numbers };
+  if (m.h1 < mo.h1MinPct || m.h1 > mo.h1MaxPct) return { pass: false, reason: `momentum h1 ${m.h1}% outside +${mo.h1MinPct}%..+${mo.h1MaxPct}%`, numbers };
+  if (!isNum(m.m5)) return { pass: false, reason: 'm5 change missing', numbers };
+  if (m.m5 < mo.minM5Pct) return { pass: false, reason: `momentum m5 ${m.m5}% < +${mo.minM5Pct}%`, numbers };
+  if (ratio === null) return { pass: false, reason: '5-min txns missing', numbers };
+  if (ratio < mo.minBuySellRatio5m) return { pass: false, reason: `momentum buys/sells ${r2(ratio)}x < ${mo.minBuySellRatio5m}x`, numbers };
+  if (!isNum(m.volume5m) || m.volume5m < mo.minVolume5mUsd) return { pass: false, reason: `momentum 5-min volume $${Math.round(m.volume5m || 0)} < $${mo.minVolume5mUsd}`, numbers };
+  if (!isNum(abovePct)) return { pass: false, reason: '15-min low missing', numbers };
+  if (abovePct < mo.minAboveLow15mPct) return { pass: false, reason: `momentum only ${r2(abovePct)}% above 15-min low (< ${mo.minAboveLow15mPct}%)`, numbers };
+  return { pass: true, reason: `momentum: ${r2(pullbackPct)}% off 2h high, h1 ${m.h1}%, m5 +${m.m5}%`, numbers };
+}
+
 // ---------- 5. Hygiene (Risk Manager) ----------
 function checkHygiene(mint, coinMemory, openTrades, cfg, now) {
   const mem = (coinMemory && coinMemory[mint]) || {};
@@ -216,7 +242,7 @@ function checkCost(buyInLamports, sellOutLamports, cfgCost, feeSolPerSwap) {
   const allInPct = (1 - (sellOutLamports / 1e9 - 2 * feeSolPerSwap) / (buyInLamports / 1e9)) * 100;
   const gated = cfgCost.includeNetworkFeesInRoundTrip ? allInPct : quoteRoundTripPct;
   const numbers = { roundTripCostPct: r2(quoteRoundTripPct), allInCostPct: r2(allInPct) };
-  if (gated > cfgCost.maxRoundTripPct) return { pass: false, reason: `round trip costs ${r2(gated)}% (> ${cfgCost.maxRoundTripPct}%)`, numbers };
+  if (gated > cfgCost.maxRoundTripPct + 1e-9) return { pass: false, reason: `round trip costs ${r2(gated)}% (> ${cfgCost.maxRoundTripPct}%)`, numbers };
   return { pass: true, reason: `round trip ${r2(quoteRoundTripPct)}% (all-in with fees ${r2(allInPct)}%)`, numbers };
 }
 
@@ -259,6 +285,6 @@ function chiefDecide(reports, required) {
 
 module.exports = {
   priceNear, windowHigh, windowLow, coverageMin,
-  checkUniverse, checkTrend, checkPullback, checkBounce, checkHygiene, checkRiskLimits,
+  checkUniverse, checkTrend, checkPullback, checkBounce, checkMomentum, checkHygiene, checkRiskLimits,
   checkSafety, slimRugcheckReport, holderConcentration, checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
 };
