@@ -538,7 +538,7 @@ class Desk {
     this.save();
 
     const pass = { RISK: 0, SAFETY: 0, COST: 0, CHIEF: 0, LP_reject: 0 }; const before = s.closedTrades.length + s.openTrades.length;
-    this.scanPass = pass;
+    this.scanPass = pass; this.scanLpPools = new Set();
     const maxC = CONFIG.schedule.maxCandidatesPerScan || 8;
     for (const c of candidates.slice(0, maxC)) {
       await this.chiefConsider(c);
@@ -549,7 +549,7 @@ class Desk {
       passing: Object.fromEntries(Object.entries(byStrat).map(([k, list]) => [k, list.filter((c) => c.strategy === k).map((c) => (s.market[c.mint] && s.market[c.mint].symbol) || c.mint.slice(0, 6))])) };
     // ONE log line per scan
     const watched = Object.keys(s.watchlist).length;
-    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} LP_reject=${pass.LP_reject} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} LP_reject=${pass.LP_reject} LP_pools_rejected=${s.lpRejects && s.lpRejects.pools ? s.lpRejects.uniquePools : 0} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
   }
 
   // Signals = entry-rule passes before RISK / SAFETY / COST / CHIEF. scanPasses counts every scan a coin passes;
@@ -647,10 +647,10 @@ class Desk {
         if (safety.pass && strat === 'fresh' && lc && lc.enabled) {
           const lp = S.checkLpLock(await this.lpLockInfo(m, report), lc);
           safety.numbers = Object.assign({}, safety.numbers, lp.numbers);
-          if (lp.pass) safety.reason = `${safety.reason}; ${lp.reason}`;
+          if (lp.pass) { safety.reason = `${safety.reason}; ${lp.reason}`; this.recordLpOutcome('passed', sym, m.pairAddress, lp.reason); }
           else {
             safety = { pass: false, reason: `LP check: ${lp.reason}`, numbers: safety.numbers };
-            this.countLpReject(lp.kind, sym, m.pairAddress, lp.reason);
+            this.recordLpOutcome(lp.kind, sym, m.pairAddress, lp.reason);
           }
         }
         this.agent('SAFETY', { status: s.agents.SAFETY.status === 'error' && !report ? 'error' : 'idle', runs: s.agents.SAFETY.runs + 1 });
@@ -767,15 +767,65 @@ class Desk {
     return info;
   }
 
-  countLpReject(kind, sym, pool, reason) {
+  // LP check bookkeeping, ONCE per pool: a pool is counted and posted to the team chat the first time it is rejected,
+  // and again only when its outcome changes (unverified <-> not_locked, or rejected -> passed). Re-checks of the
+  // same pool with the same outcome only bump rawChecks (every LP check that rejected, one per pool per scan).
+  lpRejectState() {
     const s = this.state;
-    const r = s.lpRejects || (s.lpRejects = { total: 0, notLocked: 0, unverified: 0, last: [] });
-    r.total++;
-    if (kind === 'not_locked') r.notLocked++; else r.unverified++;
-    r.last.push({ at: new Date().toISOString(), coin: sym, pool, kind, reason });
-    if (r.last.length > 20) r.last.splice(0, r.last.length - 20);
-    if (this.scanPass) this.scanPass.LP_reject = (this.scanPass.LP_reject || 0) + 1;
-    this.say('SAFETY', `${sym}: FRESH LP check rejected the buy – ${reason}`, { pool, kind, lpRejectsTotal: r.total }, 'veto', 'CHIEF');
+    let r = s.lpRejects;
+    if (!r || !r.pools) { // migrate the old per-scan counters (total = raw rejections, not unique pools)
+      const old = r || {};
+      r = s.lpRejects = { uniquePools: 0, notLocked: 0, unverified: 0, laterPassed: 0, rawChecks: old.total || 0,
+        uniqueSince: new Date().toISOString(), pools: {}, last: [] };
+    }
+    return r;
+  }
+
+  recordLpOutcome(kind, sym, pool, reason) {
+    const r = this.lpRejectState(); const nowIso = new Date().toISOString();
+    pool = pool || `unknown:${sym}`;
+    const prev = r.pools[pool];
+    const bucket = (k) => (k === 'not_locked' ? 'notLocked' : k === 'unverified' ? 'unverified' : 'laterPassed');
+    const note = (text, k) => {
+      r.last.push({ at: nowIso, coin: sym, pool, kind: k, reason });
+      if (r.last.length > 20) r.last.splice(0, r.last.length - 20);
+      this.say('SAFETY', text, { pool, kind: k, uniquePoolsRejected: r.uniquePools }, k === 'passed' ? 'info' : 'veto', 'CHIEF');
+    };
+    if (kind === 'passed') {
+      if (!prev || prev.kind === 'passed') return;
+      r[bucket(prev.kind)]--; r.laterPassed++;
+      Object.assign(prev, { kind, reason, lastAt: nowIso });
+      note(`${sym}: FRESH LP check now PASSES for this pool (earlier rejected) – ${reason}`, kind);
+      return;
+    }
+    r.rawChecks++;
+    if (this.scanPass && !(this.scanLpPools || (this.scanLpPools = new Set())).has(pool)) { this.scanLpPools.add(pool); this.scanPass.LP_reject++; }
+    if (!prev) {
+      r.uniquePools++; r[bucket(kind)]++;
+      r.pools[pool] = { coin: sym, kind, reason, firstAt: nowIso, lastAt: nowIso, checks: 1 };
+      note(`${sym}: FRESH LP check rejected the buy – ${reason}`, kind);
+    } else if (prev.kind !== kind) {
+      r[bucket(prev.kind)]--; r[bucket(kind)]++;
+      Object.assign(prev, { kind, reason, lastAt: nowIso, checks: prev.checks + 1 });
+      note(`${sym}: FRESH LP check outcome changed – rejected the buy – ${reason}`, kind);
+    } else { prev.lastAt = nowIso; prev.checks++; }
+    // keep the per-pool memory small: forget pools not seen for 24 h (their counts stay in the totals)
+    const keys = Object.keys(r.pools);
+    if (keys.length > 300) for (const k of keys) if (Date.now() - Date.parse(r.pools[k].lastAt) > 24 * 3600e3) delete r.pools[k];
+  }
+
+  lpCheckStatus(sc) {
+    const r = this.lpRejectState();
+    return {
+      enabled: Boolean(sc.lpCheck && sc.lpCheck.enabled), minLockedOrBurnedPct: sc.lpCheck && sc.lpCheck.minLockedOrBurnedPct,
+      uniquePoolsRejected: r.uniquePools,          // distinct pools ever rejected (since uniqueSince)
+      notLocked: r.notLocked, unverified: r.unverified, // distinct pools by their latest outcome
+      laterPassed: r.laterPassed,                  // distinct pools rejected earlier that later passed
+      rawRejectedChecks: r.rawChecks,              // every rejecting check, one per pool per scan (includes the old per-scan total)
+      total: r.uniquePools,                        // kept for older readers: now = uniquePoolsRejected
+      uniqueSince: r.uniqueSince, poolsRemembered: Object.keys(r.pools).length,
+      last: r.last                                 // last 20 outcome changes (first rejection / change / later pass)
+    };
   }
 
   // ---------- EXECUTOR: second buy quote, 5 s after the Chief approves ----------
@@ -1063,7 +1113,7 @@ class Desk {
         signals: { scanPasses: sig.scanPasses, episodes: sig.episodes, passingNow: (sig.passingNow || []).length, lastSignalAt: sig.lastSignalAt || null,
           currentHour: lastHour && lastHour[k] ? Object.assign({ hour: lastHour.hour }, lastHour[k]) : null },
         signalsHourly: hourly.slice(-24).map((b) => ({ hour: b.hour, passes: (b[k] && b[k].passes) || 0, episodes: (b[k] && b[k].episodes) || 0 })),
-        lpCheck: k === 'fresh' ? Object.assign({ enabled: Boolean(sc.lpCheck && sc.lpCheck.enabled), minLockedOrBurnedPct: sc.lpCheck && sc.lpCheck.minLockedOrBurnedPct }, s.lpRejects || { total: 0, notLocked: 0, unverified: 0, last: [] }) : undefined,
+        lpCheck: k === 'fresh' ? this.lpCheckStatus(sc) : undefined,
         tuner: k === 'pullback' ? { overrides: s.tuner.overrides || {} } : (s.tuner.byStrategy[k] || { overrides: {} }),
         rules: k === 'pullback' ? { entry: 'CONFIG.entry', exits: CONFIG.exits } : sc
       });

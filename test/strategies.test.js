@@ -438,7 +438,7 @@ test('LP gate in the desk: RugCheck LP not locked rejects the fresh buy, logs it
     assert.equal(state.openTrades.length, 0);
     assert.match(state.decisions[state.decisions.length - 1].reason, /SAFETY vetoed: LP check: only 0% of the LP is locked\/burned/);
     assert.ok(state.chat.some((m) => m.from === 'SAFETY' && /FRESH LP check rejected the buy/.test(m.text)));
-    assert.equal(state.lpRejects.total, 1); assert.equal(state.lpRejects.notLocked, 1);
+    assert.equal(state.lpRejects.uniquePools, 1); assert.equal(state.lpRejects.notLocked, 1);
     await desk.chiefConsider({ mint: 'FlushUnlocked', strategy: 'flush', signal: sig('flush ok') });
     assert.equal(state.openTrades.length, 1); // flush has no LP rule
     const st = desk.status();
@@ -492,5 +492,42 @@ test('manual unlock: clears only that strategy\'s pause once, logs it, never re-
     desk.applyManualUnlocks(now + 1000, list);
     assert.equal(state.strategyRisk.fresh.cooldownUntil, now + 3600e3);
     assert.equal(state.manualUnlocks.filter((u) => u.id === 'u1').length, 1);
+  });
+});
+
+
+test('LP check counts and posts each pool once; reposts only when the outcome changes', async () => {
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshOnce');
+    const posts = () => state.chat.filter((m) => m.from === 'SAFETY' && /FRESH LP check/.test(m.text)).length;
+    for (let i = 0; i < 3; i++) { state.lastTradeAt = {}; state.cooldowns = {}; await desk.chiefConsider({ mint: 'FreshOnce', strategy: 'fresh', signal: sig('fresh ok') }); }
+    assert.equal(state.openTrades.length, 0);
+    assert.equal(posts(), 1);
+    let st = desk.status().strategies.fresh.lpCheck;
+    assert.equal(st.uniquePoolsRejected, 1); assert.equal(st.notLocked, 1); assert.equal(st.unverified, 0);
+    assert.equal(st.rawRejectedChecks, 3); assert.equal(st.total, 1);
+    // outcome changes: not locked -> unverified (reposted, still one unique pool)
+    desk.recordLpOutcome('unverified', 'FRES', 'Pool-FreshOnce', 'LP lock/burn could not be verified (x)');
+    desk.recordLpOutcome('unverified', 'FRES', 'Pool-FreshOnce', 'LP lock/burn could not be verified (x)');
+    assert.equal(posts(), 2);
+    st = desk.status().strategies.fresh.lpCheck;
+    assert.equal(st.uniquePoolsRejected, 1); assert.equal(st.notLocked, 0); assert.equal(st.unverified, 1); assert.equal(st.rawRejectedChecks, 5);
+    // later passes: posted once
+    desk.recordLpOutcome('passed', 'FRES', 'Pool-FreshOnce', 'LP 100% locked/burned');
+    desk.recordLpOutcome('passed', 'FRES', 'Pool-FreshOnce', 'LP 100% locked/burned');
+    assert.equal(posts(), 3);
+    st = desk.status().strategies.fresh.lpCheck;
+    assert.equal(st.unverified, 0); assert.equal(st.laterPassed, 1); assert.equal(st.uniquePoolsRejected, 1);
+    // a pool that only ever passed is not counted or posted
+    desk.recordLpOutcome('passed', 'GOOD', 'Pool-Good', 'LP 100% locked/burned');
+    assert.equal(posts(), 3);
+  }, () => 0.996, { lpPct: () => 0 });
+});
+
+test('LP check: old per-scan counters migrate to the unique-pool shape', async () => {
+  await withDesk(async ({ desk, state }) => {
+    state.lpRejects = { total: 353, notLocked: 314, unverified: 39, last: [] };
+    const st = desk.status().strategies.fresh.lpCheck;
+    assert.equal(st.rawRejectedChecks, 353); assert.equal(st.uniquePoolsRejected, 0); assert.ok(st.uniqueSince);
   });
 });

@@ -46,7 +46,7 @@ function freshState() {
     lastScan: null,
     manualUnlocks: [],   // one-shot manual strategy unlocks already applied (CONFIG.manualUnlocks)
     lpCache: {},         // pool -> { at, info } LP lock/burn facts (FRESH), 60 s
-    lpRejects: { total: 0, notLocked: 0, unverified: 0, last: [] }, // FRESH buys stopped by the LP check
+    lpRejects: null,     // FRESH LP check: unique rejected pools + raw checks (see team.recordLpOutcome)
     seq: 0
   };
 }

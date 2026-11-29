@@ -94,9 +94,15 @@ Definitions:
        A pool with < 1,000,000 LP units left is treated as empty (0%).
      - **Bonding curves** (pump.fun `6EF8…`, Meteora DBC `dbci…`, Raydium LaunchLab `LanM…`): nobody can withdraw → 100%.
      - **Anything else** (Meteora DLMM / DAMM v1 / v2, Raydium AMM v4 / CPMM, Orca, …): not checked on-chain → unverified.
-  3. Unverified (RPC error, unknown program, missing data) → **no buy**. Every rejection is written to the team chat
-     and counted in `status.strategies.fresh.lpCheck` (`total`, `notLocked`, `unverified`, last 20) and in the
-     `[scan]` line as `LP_reject=`.
+  3. Unverified (RPC error, unknown program, missing data) → **no buy**.
+  - Counting is **once per pool**: the first rejection of a pool is posted to the team chat and counted; the same pool
+    rejected again with the same outcome on later scans is not re-posted or re-counted. It is posted again only if its
+    outcome changes (unverified ↔ not locked, or rejected → passes).
+  - `status.strategies.fresh.lpCheck`: `uniquePoolsRejected` (distinct pools, = `total`), `notLocked` / `unverified`
+    (distinct pools by latest outcome), `laterPassed`, `rawRejectedChecks` (every rejecting check, one per pool per
+    scan; includes the earlier per-scan total), `uniqueSince`, `last` (last 20 outcome changes).
+  - `[scan]` line: `LP_reject=` = distinct pools rejected **in that scan**; `LP_pools_rejected=` = distinct pools
+    rejected **in total**.
 - Fresh pools safety stays strict: mint AND freeze authority revoked, top-10 holders ≤ 35% (RugCheck, then the Solana
   RPC fallback). If safety can't be verified, no buy.
 
