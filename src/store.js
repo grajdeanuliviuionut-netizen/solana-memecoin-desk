@@ -4,7 +4,12 @@ const fs = require('fs');
 const path = require('path');
 const { CONFIG } = require('./config');
 
-const STATE_PATH = path.resolve(process.env.STATE_PATH || path.join(process.cwd(), 'data', 'state.json'));
+// STATE_PATH if set; else /data/state.json when a /data folder exists (Railway volume); else ./data/state.json
+function defaultStatePath() {
+  try { if (fs.statSync('/data').isDirectory()) return '/data/state.json'; } catch { /* no /data folder */ }
+  return path.join(process.cwd(), 'data', 'state.json');
+}
+const STATE_PATH = path.resolve(process.env.STATE_PATH || defaultStatePath());
 
 function freshState() {
   const now = Date.now();
@@ -70,4 +75,4 @@ function save(state) {
   }
 }
 
-module.exports = { load, save, freshState, utcDay, STATE_PATH, isPending: () => pending };
+module.exports = { load, save, freshState, utcDay, STATE_PATH, defaultStatePath, isPending: () => pending };

@@ -36,7 +36,7 @@ app.get('/api/trades.csv', (req, res) => {
 });
 
 app.get('/api/reviews', (req, res) => res.json(state.reviews.slice().reverse()));
-app.get('/health', (req, res) => res.json({ ok: true, mode: 'PAPER' }));
+app.get('/health', (req, res) => res.status(200).json({ ok: true }));
 
 const server = app.listen(Number(process.env.PORT) || 3000, () => {
   const port = server.address().port;

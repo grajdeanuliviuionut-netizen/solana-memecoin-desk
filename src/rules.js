@@ -125,17 +125,87 @@ function checkRiskLimits(risk, cfgRisk, tradeSizeSol, now) {
 function r4(x) { return isNum(x) ? Math.round(x * 10000) / 10000 : x; }
 
 // ---------- 7. Safety (Safety Officer, RugCheck report) ----------
+const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+
+// Does a RugCheck knownAccounts "type" mean an AMM / pool / liquidity / exchange account?
+function isPoolLikeType(type, cfg) {
+  const t = String(type || '').toLowerCase();
+  return (cfg.excludeKnownTypes || []).some((k) => t.includes(String(k).toLowerCase()));
+}
+
+// All pool / LP addresses listed in report.markets (pool account, its two vaults, LP mint, vault owners).
+function poolAddressesFromMarkets(markets) {
+  const set = new Set();
+  const add = (a) => { if (typeof a === 'string' && a && a !== SYSTEM_PROGRAM) set.add(a); };
+  for (const mk of Array.isArray(markets) ? markets : []) {
+    if (!mk) continue;
+    add(mk.pubkey); add(mk.liquidityA); add(mk.liquidityB); add(mk.mintLP);
+    if (mk.liquidityAAccount) add(mk.liquidityAAccount.owner);
+    if (mk.liquidityBAccount) add(mk.liquidityBAccount.owner);
+  }
+  return set;
+}
+
+// Shrinks the (huge) RugCheck report to what the Safety Officer needs, keeping the pool facts
+// about the holders so the decision can be re-checked later from the cache.
+function slimRugcheckReport(d, cfg) {
+  const holders = (d.topHolders || []).slice(0, cfg.holderListLength || 20).map((h) => ({ address: h.address, owner: h.owner || null, pct: h.pct, insider: h.insider }));
+  const pools = poolAddressesFromMarkets(d.markets);
+  const known = d.knownAccounts && typeof d.knownAccounts === 'object' ? d.knownAccounts : {};
+  const keepKnown = {}; const keepPools = [];
+  for (const h of holders) {
+    for (const a of [h.address, h.owner]) {
+      if (!a) continue;
+      if (known[a]) keepKnown[a] = known[a];
+      if (pools.has(a)) keepPools.push(a);
+    }
+  }
+  return { mintAuthority: d.mintAuthority || null, freezeAuthority: d.freezeAuthority || null, rugged: Boolean(d.rugged), score: d.score, score_normalised: d.score_normalised,
+    topHolders: holders, knownAccounts: keepKnown, poolAddresses: keepPools };
+}
+
+// Top-10 holder share: raw, and "without pools" (AMM/pool/liquidity/exchange accounts removed).
+// A holder counts as a pool if its token-account address OR its owner is (a) in knownAccounts with a
+// pool-like type, or (b) a pool / LP address from report.markets (or report.poolAddresses).
+function holderConcentration(report, cfg) {
+  const n = cfg.topHoldersCount || 10;
+  const holders = Array.isArray(report.topHolders) ? report.topHolders : null;
+  if (!holders) return null;
+  const known = report.knownAccounts || {};
+  const pools = poolAddressesFromMarkets(report.markets);
+  for (const a of report.poolAddresses || []) pools.add(a);
+  const poolReason = (h) => {
+    for (const a of [h.address, h.owner]) {
+      if (!a) continue;
+      if (known[a] && isPoolLikeType(known[a].type, cfg)) return `${known[a].type}${known[a].name ? ' ' + known[a].name : ''}`;
+      if (pools.has(a)) return 'pool/LP address in markets';
+    }
+    return null;
+  };
+  const pct = (h) => Number(h.pct) || 0;
+  const raw = holders.slice(0, n).reduce((a, h) => a + pct(h), 0);
+  const nonPool = []; const excluded = [];
+  for (const h of holders) {
+    const why = poolReason(h);
+    if (why) { if (excluded.length < 10 && nonPool.length < n) excluded.push({ address: h.address, pct: r2(pct(h)), why }); } else nonPool.push(h);
+  }
+  const without = nonPool.slice(0, n).reduce((a, h) => a + pct(h), 0);
+  return { raw, without, excluded, nonPoolCount: Math.min(nonPool.length, n), listed: holders.length };
+}
+
 function checkSafety(report, cfg) {
   if (!report || typeof report !== 'object') return { pass: false, reason: 'RugCheck report missing', numbers: {} };
-  const holders = Array.isArray(report.topHolders) ? report.topHolders : null;
-  const top10 = holders ? holders.slice(0, 10).reduce((s, h) => s + (Number(h.pct) || 0), 0) : null;
-  const numbers = { mintAuthority: report.mintAuthority || null, freezeAuthority: report.freezeAuthority || null, rugged: Boolean(report.rugged), top10HolderPct: r2(top10), rugcheckScore: report.score_normalised ?? report.score ?? null };
+  const hc = holderConcentration(report, cfg);
+  const numbers = { mintAuthority: report.mintAuthority || null, freezeAuthority: report.freezeAuthority || null, rugged: Boolean(report.rugged),
+    top10RawPct: hc ? r2(hc.raw) : null, top10HolderPct: hc ? r2(hc.without) : null, poolsExcluded: hc ? hc.excluded : [],
+    rugcheckScore: report.score_normalised ?? report.score ?? null };
   if (cfg.requireMintRevoked && report.mintAuthority) return { pass: false, reason: 'mint authority NOT revoked', numbers };
   if (cfg.requireFreezeRevoked && report.freezeAuthority) return { pass: false, reason: 'freeze authority NOT revoked', numbers };
   if (cfg.rejectRugged && report.rugged) return { pass: false, reason: 'RugCheck flags token as RUGGED', numbers };
-  if (top10 === null) return { pass: false, reason: 'top holder data missing', numbers };
-  if (top10 > cfg.maxTop10HolderPct) return { pass: false, reason: `top 10 holders own ${r2(top10)}% (> ${cfg.maxTop10HolderPct}%)`, numbers };
-  return { pass: true, reason: `authorities revoked, not rugged, top10 ${r2(top10)}%`, numbers };
+  if (!hc) return { pass: false, reason: 'top holder data missing', numbers };
+  const label = `top10 ${r2(hc.raw)}% raw, ${r2(hc.without)}% without pools`;
+  if (hc.without > cfg.maxTop10HolderPct) return { pass: false, reason: `${label} (> ${cfg.maxTop10HolderPct}%)`, numbers };
+  return { pass: true, reason: `authorities revoked, not rugged, ${label}`, numbers };
 }
 
 // ---------- 8. Cost (Cost Checker, Jupiter quotes) ----------
@@ -190,5 +260,5 @@ function chiefDecide(reports, required) {
 module.exports = {
   priceNear, windowHigh, windowLow, coverageMin,
   checkUniverse, checkTrend, checkPullback, checkBounce, checkHygiene, checkRiskLimits,
-  checkSafety, checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
+  checkSafety, slimRugcheckReport, holderConcentration, checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
 };

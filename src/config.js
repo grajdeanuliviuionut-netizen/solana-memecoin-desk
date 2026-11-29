@@ -118,7 +118,11 @@ const CONFIG = {
     requireMintRevoked: true,
     requireFreezeRevoked: true,
     rejectRugged: true,
-    maxTop10HolderPct: 35,
+    maxTop10HolderPct: 35,         // applied to the top-10 share WITHOUT pool/AMM/exchange accounts
+    topHoldersCount: 10,
+    holderListLength: 20,          // holders kept from the report so pools can be skipped and the next ones counted
+    // RugCheck knownAccounts types (substring, case-insensitive) that are NOT real holders
+    excludeKnownTypes: ['AMM', 'POOL', 'LIQUIDITY', 'EXCHANGE', 'CEX', 'DEX'],
     cacheMinutes: 30
   },
 
@@ -126,7 +130,9 @@ const CONFIG = {
     quoteUrl: 'https://lite-api.jup.ag/swap/v1/quote?inputMint={in}&outputMint={out}&amount={amount}&slippageBps={slippage}',
     slippageBps: 150,
     maxRoundTripPct: 1.2,                 // skip if quote round trip loses more than this
-    includeNetworkFeesInRoundTrip: false  // false = gate on Jupiter quotes only (fees still charged on every trade)
+    includeNetworkFeesInRoundTrip: false, // false = gate on Jupiter quotes only (fees still charged on every trade)
+    reQuoteDelayMs: 5000,                 // after the Chief approves, wait this long, then fetch a 2nd buy quote for the entry
+    maxReQuoteTokenLossPct: 1             // cancel the buy if the 2nd quote gives more than 1% fewer tokens
   },
 
   exits: {
