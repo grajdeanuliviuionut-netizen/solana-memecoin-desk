@@ -1,0 +1,126 @@
+'use strict';
+/**
+ * The ONE shared fetch helper.
+ *  - 10 s timeout (configurable per call for the AI agent only)
+ *  - retry once on network error / 5xx / timeout
+ *  - on HTTP 429 the whole host backs off for 60 s (calls during backoff fail fast,
+ *    or, with opts.waitOnBackoff, wait the 60 s out and retry once)
+ *  - per-host minimum gap between calls (GeckoTerminal: 2.5 s)
+ *  - NEVER throws: always resolves to { ok, status, data, error }
+ * It only performs GET requests to public data/quote endpoints, plus the optional
+ * xAI chat call. There is no transaction or swap code anywhere in this project.
+ */
+const { CONFIG } = require('./config');
+
+const hostState = new Map(); // host -> { backoffUntil, nextSlot, ok, fail, lastError, lastOkAt, lastErrorAt }
+let onSourceUpdate = null;
+
+function setSourceListener(fn) { onSourceUpdate = fn; }
+
+function hostOf(url) {
+  try { return new URL(url).host; } catch { return 'invalid'; }
+}
+
+function hs(host) {
+  if (!hostState.has(host)) {
+    hostState.set(host, { backoffUntil: 0, nextSlot: 0, ok: 0, fail: 0, lastError: null, lastOkAt: null, lastErrorAt: null, last429At: null });
+  }
+  return hostState.get(host);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Reserve a time slot so calls to one host are spaced by hostGapMs (serialised).
+async function waitForSlot(host) {
+  const gap = (CONFIG.http.hostGapMs && CONFIG.http.hostGapMs[host]) || 0;
+  const s = hs(host);
+  const now = Date.now();
+  const slot = Math.max(now, s.nextSlot);
+  s.nextSlot = slot + gap;
+  if (slot > now) await sleep(slot - now);
+}
+
+function report(host) {
+  if (onSourceUpdate) {
+    try { onSourceUpdate(host, sourceStatus()[host]); } catch { /* never crash */ }
+  }
+}
+
+async function fetchJson(url, opts = {}) {
+  const host = hostOf(url);
+  const s = hs(host);
+  const timeoutMs = opts.timeoutMs || CONFIG.http.timeoutMs;
+  const retries = opts.retries === undefined ? CONFIG.http.retries : opts.retries;
+  const fetchFn = opts.fetchImpl || globalThis.fetch;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (Date.now() < s.backoffUntil && opts.waitOnBackoff) {
+      await sleep(s.backoffUntil - Date.now()); // wait out the 60 s back-off, then try
+    }
+    if (Date.now() < s.backoffUntil) {
+      return { ok: false, status: 429, data: null, error: `backing off after HTTP 429 until ${new Date(s.backoffUntil).toISOString()}` };
+    }
+    await waitForSlot(host);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetchFn(url, {
+        method: opts.method || 'GET',
+        headers: Object.assign({ accept: 'application/json', 'user-agent': 'solana-memecoin-desk-paper/2.0' }, opts.headers || {}),
+        body: opts.body,
+        signal: ctrl.signal
+      });
+      clearTimeout(timer);
+      if (res.status === 429) {
+        s.backoffUntil = Date.now() + CONFIG.http.backoff429Ms;
+        s.fail++; s.lastError = 'HTTP 429 (rate limited) – backing off 60 s'; s.lastErrorAt = Date.now(); s.last429At = Date.now();
+        report(host);
+        if (opts.waitOnBackoff && attempt < retries) continue; // retry once after the back-off
+        return { ok: false, status: 429, data: null, error: s.lastError };
+      }
+      if (!res.ok) {
+        const err = `HTTP ${res.status}`;
+        if (res.status >= 500 && attempt < retries) { await sleep(CONFIG.http.retryDelayMs); continue; }
+        s.fail++; s.lastError = err; s.lastErrorAt = Date.now(); report(host);
+        let data = null;
+        try { data = await res.json(); } catch { /* ignore */ }
+        return { ok: false, status: res.status, data, error: err };
+      }
+      let data;
+      try { data = await res.json(); } catch (e) {
+        if (attempt < retries) { await sleep(CONFIG.http.retryDelayMs); continue; }
+        s.fail++; s.lastError = 'invalid JSON'; s.lastErrorAt = Date.now(); report(host);
+        return { ok: false, status: res.status, data: null, error: 'invalid JSON' };
+      }
+      s.ok++; s.lastOkAt = Date.now(); report(host);
+      return { ok: true, status: res.status, data, error: null };
+    } catch (e) {
+      clearTimeout(timer);
+      const err = e && e.name === 'AbortError' ? `timeout after ${timeoutMs} ms` : `network error: ${(e && e.message) || e}`;
+      if (attempt < retries) { await sleep(CONFIG.http.retryDelayMs); continue; }
+      s.fail++; s.lastError = err; s.lastErrorAt = Date.now(); report(host);
+      return { ok: false, status: 0, data: null, error: err };
+    }
+  }
+  return { ok: false, status: 0, data: null, error: 'unreachable' };
+}
+
+function sourceStatus() {
+  const out = {};
+  for (const [host, s] of hostState.entries()) {
+    out[host] = {
+      okCalls: s.ok,
+      failedCalls: s.fail,
+      lastOkAt: s.lastOkAt ? new Date(s.lastOkAt).toISOString() : null,
+      lastErrorAt: s.lastErrorAt ? new Date(s.lastErrorAt).toISOString() : null,
+      lastError: s.lastError,
+      backingOff: Date.now() < s.backoffUntil,
+      backoffUntil: s.backoffUntil > Date.now() ? new Date(s.backoffUntil).toISOString() : null
+    };
+  }
+  return out;
+}
+
+function _resetForTests() { hostState.clear(); }
+
+module.exports = { fetchJson, sourceStatus, setSourceListener, _resetForTests };
