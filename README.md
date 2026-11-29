@@ -75,11 +75,15 @@ Definitions:
   of samples), or DexScreener's h1 change if that shows a bigger fall. **Low of the drop** = lowest price after that high.
 - **Heavy volume** (flush): DexScreener `volume.h1 ≥ 2 × volume.h24 / 24` (the last hour traded at least twice the
   average hour of the last day).
-- **24h range** (range): high/low of 24 GeckoTerminal hourly candles (SOL-priced), merged with own samples and the
-  current price; refreshed every 45 min per coin, at most one GeckoTerminal call per market tick.
+- **24h range** (range): high/low of 24 GeckoTerminal hourly candles (SOL-priced), merged with the desk's own hourly
+  high/low buckets and the current price; refreshed every 45 min per coin, at most one GeckoTerminal call per market tick.
+  A GT range older than 6 h is not used. Because GeckoTerminal often answers HTTP 429 from Railway, the desk also keeps
+  its own hourly buckets (coins with ≥ $500k liquidity) and uses them alone once they cover ≥ 20 h. No range = no trade.
 - **5-min candle turns up** (range): candles built from own 1-min samples: the latest 5 min (plus the current price) and
   the 5 min before. Turns up = close > open AND close > previous close AND DexScreener m5 > 0.
 - **Trades since creation** (fresh): DexScreener `txns.h1` buys + sells (the pool is younger than 1 h).
+- **Unsellable positions**: if Jupiter answers "No routes found" for 6 sell quotes in a row (liquidity pulled), the
+  rest of the position is booked at **0 SOL** (other quote failures still close at the last good quote).
 - Fresh pools safety stays strict: mint AND freeze authority revoked, top-10 holders ≤ 35% (RugCheck, then the Solana
   RPC fallback). If safety can't be verified, no buy.
 
@@ -240,6 +244,8 @@ Every agent message is printed as one line, and once per scan (every 60 s) there
 
 ## Reliability
 
+* The fetch helper's 10 s timeout also covers reading the response body: a server that sent headers and then
+  stalled (seen with the public Solana RPC) used to freeze the market loop for minutes.
 * One shared fetch helper (`src/http.js`): 10 s timeout, retries once, backs off 60 s per host on HTTP 429, never throws. A failing source shows up as an error on that agent's card and on the source table. It never crashes the bot.
 * Missing data always means **no buy**, never a guess.
 * State is written atomically (temp file + rename) after every change.

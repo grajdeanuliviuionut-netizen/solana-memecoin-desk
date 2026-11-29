@@ -352,3 +352,48 @@ test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, n
     for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
   }
 });
+
+test('fetch helper: a server that sends headers and then stalls the body times out instead of hanging the loop', async () => {
+  http._resetForTests();
+  const stall = async (url, init) => ({
+    status: 200, ok: true,
+    json: () => new Promise((resolve, reject) => { init.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e); }); })
+  });
+  const t0 = Date.now();
+  const r = await http.fetchJson('https://stall.invalid/x', { fetchImpl: stall, timeoutMs: 50, retries: 0 });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /timeout after 50 ms \(reading the body\)/);
+  assert.ok(Date.now() - t0 < 2000);
+});
+
+test('QUOTE_FAILED with "No routes found" (liquidity pulled) books the rest at 0 SOL; other failures keep the last quote', async () => {
+  await withDesk(async ({ desk, state }) => {
+    const now = Date.now();
+    const mk = (id, err) => ({ id, mint: id, symbol: id, strategy: 'fresh', openedAt: now - 5 * MIN, sizeSol: 0.05, tokensRaw: '100', lastQuoteSol: 0.049, partials: [], realisedSol: 0, quoteFailures: 6, lastQuoteError: err, entry: {} });
+    const a = mk('RUG', 'HTTP 400: No routes found'); const b = mk('BLIP', 'timeout after 10000 ms');
+    state.openTrades.push(a, b);
+    desk.paperSell(a, { reason: 'QUOTE_FAILED', note: '6 sell quotes failed in a row – closing at last good quote' }, now);
+    desk.paperSell(b, { reason: 'QUOTE_FAILED', note: '6 sell quotes failed in a row – closing at last good quote' }, now);
+    const ca = state.closedTrades.find((t) => t.id === 'RUG'); const cb = state.closedTrades.find((t) => t.id === 'BLIP');
+    assert.ok(Math.abs(ca.pnlSol - (-0.05 - 0.0002)) < 1e-12);
+    assert.match(ca.exitNote, /no route/);
+    assert.ok(Math.abs(cb.pnlSol - (0.049 - 0.0002 - 0.05)) < 1e-12);
+  });
+});
+
+test('range: own hourly buckets give a 24h range without GeckoTerminal once they cover 20 h; GT range is merged when fresh', async () => {
+  const { Desk } = require('../src/team');
+  const state = store.freshState();
+  const desk = new Desk(state);
+  const now = Date.now(); const H = 60 * MIN; const mint = 'BigCoin1';
+  for (let i = 10; i >= 0; i--) desk.noteOwnRange(mint, now - i * H, 1 + i * 0.01);
+  assert.equal(desk.rangeFor(mint, now), null); // only ~10 h of own data, no GT range
+  state.ranges[mint] = { at: now - 60 * MIN, high: 1.3, low: 0.95 };
+  assert.deepEqual([desk.rangeFor(mint, now).high, desk.rangeFor(mint, now).low], [1.3, 0.95]);
+  state.ranges[mint].at = now - 7 * H; // older than 6 h: not used
+  assert.equal(desk.rangeFor(mint, now), null);
+  const m2 = 'BigCoin2';
+  for (let i = 23; i >= 0; i--) desk.noteOwnRange(m2, now - i * H, i > 10 ? 1.2 : 1 + i * 0.01);
+  const r = desk.rangeFor(m2, now);
+  assert.equal(r.source, 'own'); assert.equal(r.high, 1.2); assert.equal(r.low, 1.0);
+});

@@ -70,8 +70,10 @@ async function fetchJson(url, opts = {}) {
         body: opts.body,
         signal: ctrl.signal
       });
-      clearTimeout(timer);
+      // NB: the timer stays armed until the BODY is read too – a server that sends headers and then stalls
+      // used to hang the caller (and the whole market loop) for minutes.
       if (res.status === 429) {
+        clearTimeout(timer);
         s.backoffUntil = Date.now() + CONFIG.http.backoff429Ms;
         s.fail++; s.lastError = 'HTTP 429 (rate limited) – backing off 60 s'; s.lastErrorAt = Date.now(); s.last429At = Date.now();
         report(host);
@@ -81,6 +83,7 @@ async function fetchJson(url, opts = {}) {
       if (!res.ok) {
         let data = null;
         try { data = await res.json(); } catch { /* ignore */ }
+        clearTimeout(timer);
         const body = data && (typeof data.error === 'string' ? data.error : data.message || (typeof data.error === 'object' ? JSON.stringify(data.error).slice(0, 180) : ''));
         const err = body ? `HTTP ${res.status}: ${body}` : `HTTP ${res.status}`;
         if (res.status >= 500 && attempt < retries) { await sleep(CONFIG.http.retryDelayMs); continue; }
@@ -89,10 +92,13 @@ async function fetchJson(url, opts = {}) {
       }
       let data;
       try { data = await res.json(); } catch (e) {
+        clearTimeout(timer);
+        const why = ctrl.signal.aborted ? `timeout after ${timeoutMs} ms (reading the body)` : 'invalid JSON';
         if (attempt < retries) { await sleep(CONFIG.http.retryDelayMs); continue; }
-        s.fail++; s.lastError = 'invalid JSON'; s.lastErrorAt = Date.now(); report(host);
-        return { ok: false, status: res.status, data: null, error: 'invalid JSON' };
+        s.fail++; s.lastError = why; s.lastErrorAt = Date.now(); report(host);
+        return { ok: false, status: res.status, data: null, error: why };
       }
+      clearTimeout(timer);
       s.ok++; s.lastOkAt = Date.now(); report(host);
       return { ok: true, status: res.status, data, error: null };
     } catch (e) {

@@ -41,7 +41,8 @@ function freshState() {
     signals: {},         // strategy -> { scanPasses, episodes, passingNow: [mints] }
     signalsHourly: [],   // [{ hour: 'YYYY-MM-DDTHH', <strategy>: { passes, episodes } }]
     freshWatch: {},      // mint -> new pool on the FRESH watch list
-    ranges: {},          // mint -> { at, high, low } 24h range for the RANGE strategy
+    ranges: {},          // mint -> { at, high, low } 24h range for the RANGE strategy (GeckoTerminal hourly candles)
+    rangeOwn: {},        // mint -> [[hourStartMs, high, low], ...] own hourly buckets (25 h)
     lastScan: null,
     seq: 0
   };
