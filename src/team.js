@@ -291,9 +291,15 @@ class Desk {
 
     // deterministic order: deepest liquidity first
     candidates.sort((a, b) => (s.market[b.mint].liquidityUsd || 0) - (s.market[a.mint].liquidityUsd || 0));
+    const pass = { RISK: 0, SAFETY: 0, COST: 0, CHIEF: 0 }; const before = s.closedTrades.length + s.openTrades.length;
+    this.scanPass = pass;
     for (const c of candidates) {
       await this.chiefConsider(c);
     }
+    this.scanPass = null;
+    // ONE log line per scan
+    const watched = Object.keys(s.watchlist).length;
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} universe=${universe.length} TREND_pass=${trending.length} BOUNCE_pass=${candidates.length} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL`);
   }
 
   async chiefConsider(c) {
@@ -305,7 +311,7 @@ class Desk {
       const r = { agent, decision: res.pass ? 'approve' : 'veto', reason: res.reason, numbers: Object.assign({}, res.numbers, extra) };
       reports.push(r);
       const a = s.agents[agent];
-      if (r.decision === 'approve') a.approvals++; else a.vetoes++;
+      if (r.decision === 'approve') { a.approvals++; if (this.scanPass && this.scanPass[agent] !== undefined) this.scanPass[agent]++; } else a.vetoes++;
       this.say(agent, `${sym}: ${res.reason}`, r.numbers, r.decision, 'CHIEF');
       return r.decision === 'approve';
     };
@@ -333,9 +339,7 @@ class Desk {
         else {
           const res = await fetchJson(CONFIG.safety.rugcheckUrl.replace('{mint}', c.mint));
           if (res.ok && res.data) {
-            const d = res.data;
-            report = { mintAuthority: d.mintAuthority || null, freezeAuthority: d.freezeAuthority || null, rugged: Boolean(d.rugged), score: d.score, score_normalised: d.score_normalised,
-              topHolders: (d.topHolders || []).slice(0, 10).map((h) => ({ address: h.address, pct: h.pct, insider: h.insider })) };
+            report = R.slimRugcheckReport(res.data, CONFIG.safety);
             s.rugcheckCache[c.mint] = { at: Date.now(), report };
           } else this.agentError('SAFETY', `RugCheck: ${res.error}`);
         }
@@ -386,8 +390,24 @@ class Desk {
       const chief = s.agents.CHIEF; chief.runs++;
       if (decision.decision === 'approve') {
         chief.approvals++;
-        this.say('CHIEF', `APPROVED paper buy of ${sym}: ${decision.reason}.`, { approvedBy: decision.approvedBy }, 'approve', 'EXECUTOR');
-        this.paperBuy(c, m, buyQuote, sellOutLamports, reports, decision, aiNote, safety, cost);
+        if (this.scanPass) this.scanPass.CHIEF++;
+        this.say('CHIEF', `APPROVED paper buy of ${sym}: ${decision.reason}. Waiting ${CONFIG.cost.reQuoteDelayMs / 1000} s, then re-quoting before booking.`, { approvedBy: decision.approvedBy }, 'approve', 'EXECUTOR');
+        const fill = await this.reQuoteBeforeBuy(c.mint, sym, buyQuote);
+        if (fill.cancel) {
+          rec.decision = 'cancelled'; rec.reason = fill.reason;
+          s.vetoCounts.EXECUTOR = (s.vetoCounts.EXECUTOR || 0) + 1;
+          s.agents.EXECUTOR.vetoes++;
+          this.say('EXECUTOR', `BUY CANCELLED for ${sym}: ${fill.reason}`, fill.numbers, 'veto', 'CHIEF');
+        } else {
+          const lim3 = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, Date.now());
+          if (!lim3.pass) {
+            rec.decision = 'cancelled'; rec.reason = `RISK re-check after re-quote: ${lim3.reason}`;
+            s.vetoCounts.RISK = (s.vetoCounts.RISK || 0) + 1;
+            this.say('RISK', `BUY CANCELLED for ${sym}: ${lim3.reason}`, lim3.numbers, 'veto', 'CHIEF');
+          } else {
+            this.paperBuy(c, m, fill.quote, sellOutLamports * Number(fill.quote.outAmount) / Number(buyQuote.outAmount), reports, decision, aiNote, safety, cost, fill.numbers);
+          }
+        }
       } else {
         chief.vetoes++;
         for (const v of decision.vetoedBy) s.vetoCounts[v] = (s.vetoCounts[v] || 0) + 1;
@@ -404,8 +424,32 @@ class Desk {
     }
   }
 
+  // ---------- EXECUTOR: second buy quote, 5 s after the Chief approves ----------
+  // The second quote is what the paper buy uses for entry. If it gives more than 1% fewer tokens
+  // than the first quote (the one the Cost Checker used), or cannot be fetched, the buy is cancelled.
+  async reQuoteBeforeBuy(mint, sym, firstQuote) {
+    const cc = CONFIG.cost;
+    await new Promise((r) => setTimeout(r, cc.reQuoteDelayMs));
+    const lamports = Math.round(CONFIG.paper.tradeSizeSol * 1e9);
+    const url = cc.quoteUrl.replace('{in}', SOL_MINT).replace('{out}', mint).replace('{amount}', lamports).replace('{slippage}', cc.slippageBps);
+    const res = await fetchJson(url);
+    const first = Number(firstQuote.outAmount);
+    if (!res.ok || !res.data || !res.data.outAmount) {
+      return { cancel: true, reason: `second Jupiter buy quote failed (${res.error || 'no outAmount'}) – cannot price the entry`, numbers: { firstTokens: first } };
+    }
+    const second = Number(res.data.outAmount);
+    const diffPct = (second / first - 1) * 100; // negative = fewer tokens
+    const numbers = { firstTokens: first, secondTokens: second, diffPct: R.r2(diffPct), delayMs: cc.reQuoteDelayMs };
+    this.say('EXECUTOR', `${sym}: second buy quote after ${cc.reQuoteDelayMs / 1000} s gives ${second} tokens vs ${first} on the first (${R.r2(diffPct)}%).`, numbers, 'info', 'CHIEF');
+    if (diffPct < -cc.maxReQuoteTokenLossPct) {
+      return { cancel: true, reason: `second quote gives ${R.r2(-diffPct)}% fewer tokens than the first (> ${cc.maxReQuoteTokenLossPct}%) – price moved against us`, numbers };
+    }
+    // fresh sell-side estimate for the entry mark: scale the first sell quote to the new token amount
+    return { cancel: false, quote: res.data, numbers };
+  }
+
   // ---------- EXECUTOR: paper buy ----------
-  paperBuy(c, m, buyQuote, sellOutLamports, reports, decision, aiNote, safety, cost) {
+  paperBuy(c, m, buyQuote, sellOutLamports, reports, decision, aiNote, safety, cost, reQuote) {
     const s = this.state; const now = Date.now();
     const size = CONFIG.paper.tradeSizeSol; const fee = CONFIG.paper.networkFeeSolPerSwap;
     const initialSellSol = sellOutLamports / 1e9;
@@ -419,7 +463,8 @@ class Desk {
         priceNative: m.priceNative, liquidityUsd: m.liquidityUsd, volume24h: m.volume24h, h24: m.h24, h6: m.h6, h1: m.h1, m5: m.m5,
         vs3hPct: c.trend.numbers.vs3hPct, pullbackPct: c.pullback.numbers.pullbackPct, high2h: c.pullback.numbers.high2h,
         aboveLow15mPct: c.bounce.numbers.aboveLow15mPct, buys5m: m.buys5m, sells5m: m.sells5m, volume5m: m.volume5m,
-        top10HolderPct: safety && safety.numbers.top10HolderPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct,
+        top10HolderPct: safety && safety.numbers.top10HolderPct, top10RawPct: safety && safety.numbers.top10RawPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct,
+        firstQuoteTokens: reQuote && reQuote.firstTokens, reQuoteDiffPct: reQuote && reQuote.diffPct,
         allInCostPct: cost && cost.numbers.allInCostPct, ageDays: c.universe.numbers.ageDays, priceImpactPct: buyQuote.priceImpactPct
       },
       approvedBy: decision.approvedBy.concat(['CHIEF']),
@@ -432,7 +477,7 @@ class Desk {
     s.openTrades.push(trade);
     s.coinMemory[c.mint] = Object.assign(s.coinMemory[c.mint] || {}, { lastTradeAt: now });
     this.agent('EXECUTOR', { lastRunAt: new Date().toISOString() });
-    this.say('EXECUTOR', `PAPER BUY ${m.symbol}: 0.1 SOL -> ${trade.tokensRaw} raw tokens (Jupiter quote), fee ${fee} SOL. Immediate after-cost P&L ${R.r2(pnl.pnlPct)}%.`,
+    this.say('EXECUTOR', `PAPER BUY ${m.symbol}: 0.1 SOL -> ${trade.tokensRaw} raw tokens (second Jupiter quote), fee ${fee} SOL. Immediate after-cost P&L ${R.r2(pnl.pnlPct)}%.`,
       { tokensRaw: trade.tokensRaw, roundTripCostPct: trade.entry.roundTripCostPct, open: s.openTrades.length }, 'executed');
     this.save();
   }

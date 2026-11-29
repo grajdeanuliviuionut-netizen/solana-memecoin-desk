@@ -15,7 +15,7 @@ Needs **Node.js 18 or newer**.
 ```bash
 npm install
 npm test          # offline tests (entry rules, exit rules, Chief veto, full paper cycle)
-npm start         # starts the desk; open http://localhost:3000
+npm start         # the only start command; open http://localhost:3000
 ```
 
 Environment variables (all optional):
@@ -23,7 +23,7 @@ Environment variables (all optional):
 | Variable | Default | Meaning |
 |---|---|---|
 | `PORT` | `3000` | Web port. The real port is printed on start. |
-| `STATE_PATH` | `./data/state.json` | Where the paper wallet, trades, watch list and team chat are saved after every change. They are loaded again on start, so a restart loses nothing. |
+| `STATE_PATH` | `/data/state.json` if a `/data` folder exists (Railway volume), otherwise `./data/state.json` | Where the paper wallet, trades, watch list and team chat are saved after every change. They are loaded again on start, so a restart loses nothing. |
 | `XAI_API_KEY` | *(unset → AI off)* | Optional. Turns on the Chief's AI second opinion (xAI / Grok). It can only **block** a buy. |
 | `XAI_MODEL` | `grok-4-fast-non-reasoning` | xAI model name used if the key is set. |
 
@@ -46,9 +46,10 @@ Environment variables (all optional):
 ### Run on Railway
 
 1. Create a **new, separate** Railway project and deploy this repo (Railway detects Node and runs `npm start`).
-2. Add a **Volume** mounted at `/data`, then set the variable `STATE_PATH=/data/state.json` so the paper wallet survives redeploys.
+2. Add a **Volume** mounted at `/data`. Nothing else to set: when a `/data` folder exists the bot saves to `/data/state.json` by itself, so the paper wallet survives redeploys. (You can still override with `STATE_PATH`.)
 3. Railway sets `PORT` itself. Optionally add `XAI_API_KEY`.
-4. Open the generated domain to see the dashboard.
+4. The start command is simply `npm start`. `GET /health` returns `200 {"ok":true}` once the server is up (use it as the health check).
+5. Open the generated domain to see the dashboard. The deploy log has one `[scan] ...` line per minute (see Logs below).
 
 ---
 
@@ -58,7 +59,7 @@ Environment variables (all optional):
 * `GET /api/status`: paper balance (from 2 SOL), plus cash, equity and total P&L; the config; watch-list size; last scan times; open trades with live after-cost P&L; the team chat (last 50 messages); each agent's status; and today's and all-time stats (trades, wins, win rate, average % per trade after costs, average % **without the best trade**, total SOL, best and worst trade, count of each exit reason). Also: whether buying is allowed and why, the REVIEW NEEDED flag, recent Chief decisions, veto counts, AI usage and source health.
 * `GET /api/trades.csv`: every closed trade with coin, mint, opened/closed UTC, minutes held, entry and exit SOL, fees, P&L in SOL and %, exit reason, round-trip cost %, all entry numbers, and which agents approved or vetoed.
 * `GET /api/reviews`: all of the Performance agent's daily reviews.
-* `GET /health`: a liveness check.
+* `GET /health`: returns `200 {"ok":true}` once the server is up.
 
 ---
 
@@ -74,9 +75,9 @@ A buy needs an **approve** from every required agent: **TREND, BOUNCE, RISK, SAF
 | **TREND** (Trend Analyst) | Universe: liquidity $150k–$3M, age ≥ 3 days, 24-h volume ≥ $500k. Strong trend: h24 ≥ +15%, h6 ≥ 0%, and price above its price 3 h ago (from its own history). | Market data, price history | **Approve/veto** (required) |
 | **BOUNCE** (Pullback & Bounce Detector) | Pullback: price 8–20% below its 2-h high, h1 between −15% and −4%. Bounce: m5 ≥ +0.5%, 5-min buys ≥ 1.3× sells, 5-min volume ≥ $2,000, price ≥ 1.5% above its 15-min low. | Market data, price history | **Approve/veto** (required) |
 | **RISK** (Risk Manager) | Coin hygiene: not traded in the last 12 h, and no buys for 3 days after a stop loss on the coin. Account limits: max 3 open trades and 0.3 SOL in trades; daily loss stop at −0.2 SOL (UTC day); 3-hour pause after 3 losses in a row; balance under 1.5 SOL means stop buying and show **REVIEW NEEDED**. | Paper wallet, trade history | **Approve/veto** (required) |
-| **SAFETY** (Safety Officer) | RugCheck report: rejects if the mint or freeze authority isn't revoked, the token is flagged rugged, or the top 10 holders own more than 35%. A missing report is also a veto. Results are cached for 30 min. | RugCheck | **Approve/veto** (required) |
+| **SAFETY** (Safety Officer) | RugCheck report: rejects if the mint or freeze authority isn't revoked, the token is flagged rugged, or the top 10 holders own more than 35% **without pools**. Holders that RugCheck's `knownAccounts` marks as AMM / pool / liquidity / exchange, or whose address (or owner) is a pool/LP address in `report.markets`, are not counted as holders; the next real holders fill the top 10. It logs both numbers, e.g. `top10 38% raw, 21% without pools`. A missing report is also a veto. Results are cached for 30 min. | RugCheck | **Approve/veto** (required) |
 | **COST** (Cost Checker) | Gets a Jupiter quote for buying with 0.1 SOL, then a quote for selling those tokens straight back. Vetoes if the round trip loses more than 1.2%. | Jupiter quote API | **Approve/veto** (required) |
-| **EXECUTOR** (Paper Executor & Exit Monitor) | Books the paper buy at the Cost Checker's real quote (entry = tokens the 0.1 SOL quote gives, plus a 0.0001 SOL fee). Every 15 s it gets a **fresh** Jupiter sell quote for each open trade and computes after-cost P&L = (SOL from sell quote − fees − 0.1) / 0.1. It then applies the exits and books the paper sell. | Jupiter quote API, open trades | No vote on buys. Decides exits strictly by the exit rules. |
+| **EXECUTOR** (Paper Executor & Exit Monitor) | 5 s after the Chief approves, fetches a **second** Jupiter buy quote and books the paper buy on it (entry = tokens that second 0.1 SOL quote gives, plus a 0.0001 SOL fee). It logs the difference versus the first quote, and **cancels the buy** (and says why) if the second quote gives more than 1% fewer tokens or can't be fetched. Every 15 s it gets a **fresh** Jupiter sell quote for each open trade and computes after-cost P&L = (SOL from sell quote − fees − 0.1) / 0.1. It then applies the exits and books the paper sell. | Jupiter quote API, open trades | Can **cancel** an approved buy after the re-quote (price moved >1% against us). Decides exits strictly by the exit rules. |
 | **PERFORMANCE** (Performance Reviewer) | Once per UTC day (at the day rollover) reviews the closed trades and writes plain-English notes, with numbers, on which rules and exits helped or hurt (exit reasons, cost, pullback depth, trend strength, bounce strength, liquidity, dependence on the best trade). | Closed trades, veto counts | Neither. It **only suggests** and never changes the CONFIG. |
 
 **AI (optional, Chief only):** if `XAI_API_KEY` is set, the Chief sends the candidate's numbers to xAI after all the rules have approved. The AI can answer only ALLOW or BLOCK. There is a daily cap of 100 calls and a 15 s timeout. If the AI fails, is slow, gives an unreadable answer or hits the cap, the fixed rules decide. The AI can never force a buy, change the size or change the stops.
@@ -149,11 +150,16 @@ Rules change **only** by editing this file and restarting. The bot never changes
 | `entry.retradeCooldownHours` | 12 | Hygiene |
 | `entry.stopLossCooldownDays` | 3 | Hygiene |
 | `safety.requireMintRevoked` / `requireFreezeRevoked` / `rejectRugged` | true / true / true | RugCheck rules |
-| `safety.maxTop10HolderPct` | 35 | RugCheck top-10 holders |
+| `safety.maxTop10HolderPct` | 35 | Limit on the top-10 share **without pools** |
+| `safety.topHoldersCount` | 10 | How many holders are counted |
+| `safety.holderListLength` | 20 | Holders kept from the report so pools can be skipped |
+| `safety.excludeKnownTypes` | AMM, POOL, LIQUIDITY, EXCHANGE, CEX, DEX | `knownAccounts` types (substring match) not counted as holders |
 | `safety.cacheMinutes` | 30 | RugCheck cache |
 | `cost.slippageBps` | 150 | Jupiter quote slippage |
 | `cost.maxRoundTripPct` | 1.2 | Max quote round-trip cost |
 | `cost.includeNetworkFeesInRoundTrip` | false | Gate on quotes only (fees are still charged on every trade) |
+| `cost.reQuoteDelayMs` | 5000 | Wait after Chief approval, then fetch the second buy quote used for entry |
+| `cost.maxReQuoteTokenLossPct` | 1 | Cancel the buy if the second quote gives more than this % fewer tokens |
 | `exits.takeProfitPct` / `stopLossPct` | 7 / −5 | After-cost exits |
 | `exits.lockArmPct` / `lockFloorPct` | 4 / 1 | Profit lock |
 | `exits.bounceCheckMin` / `bounceMinPct` | 45 / 1 | Failed-bounce exit |
@@ -168,6 +174,16 @@ Rules change **only** by editing this file and restarting. The bot never changes
 | `ai.dailyCallCap` / `timeoutMs` | 100 / 15000 | AI limits |
 | `review.minBucketTrades` | 5 | Minimum trades per group before the reviewer suggests anything |
 | `team.chatKeep` / `chatShow` | 500 / 50 | Team-chat messages stored / shown |
+
+## Logs
+
+Every agent message is printed as one line, and once per scan (every 60 s) there is a summary line, for example:
+
+```
+[scan] 2026-11-29T00:08:45.233Z watched=104 universe=4 TREND_pass=1 BOUNCE_pass=0 RISK_pass=0 SAFETY_pass=0 COST_pass=0 CHIEF_approved=0 new_trades=0 open=0 balance=2.0000 SOL
+```
+
+`TREND_pass` = coins in a strong uptrend, `BOUNCE_pass` = coins in a pullback that are bouncing; RISK / SAFETY / COST / CHIEF count how many of those candidates each agent approved in that scan.
 
 ## Reliability
 
