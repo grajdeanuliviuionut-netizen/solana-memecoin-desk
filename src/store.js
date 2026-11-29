@@ -35,7 +35,14 @@ function freshState() {
     lastDiscoveryAt: null,
     lastMarketAt: null,
     lastMarkAt: null,
-    tuner: { overrides: {}, lastRunAt: null, lastAction: null, history: [] },
+    tuner: { overrides: {}, lastRunAt: null, lastAction: null, history: [], byStrategy: {} },
+    test: null,          // { id, startedAt, days } – the 7-day strategy test (set on first start)
+    strategyRisk: {},    // strategy -> { consecutiveLosses, cooldownUntil, dayPnlSol, day }
+    signals: {},         // strategy -> { scanPasses, episodes, passingNow: [mints] }
+    signalsHourly: [],   // [{ hour: 'YYYY-MM-DDTHH', <strategy>: { passes, episodes } }]
+    freshWatch: {},      // mint -> new pool on the FRESH watch list
+    ranges: {},          // mint -> { at, high, low } 24h range for the RANGE strategy
+    lastScan: null,
     seq: 0
   };
 }

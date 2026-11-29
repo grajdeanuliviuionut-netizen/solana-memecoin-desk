@@ -82,20 +82,22 @@ function lastNAvgPct(closed, n) {
  * Decide loosen / tighten / hold. Tightening wins if both conditions fire.
  * Returns { action, reason, avgPct, hoursSinceBuy }.
  */
-function decideTuner(state, now, cfg) {
+function decideTuner(state, now, cfg, sinceTs = 0) {
   const noBuyMs = (cfg.noBuyHours || 3) * 3600 * 1000;
   const needN = cfg.tightenAfterTrades || 10;
   const threshold = cfg.tightenIfAvgPctBelow ?? 0;
-  const buyAt = lastBuyAt(state);
+  // sinceTs (e.g. the start of the 7-day test) counts as a "buy" so new rules get noBuyHours before the first loosen
+  const lastBuy = lastBuyAt(state);
+  const buyAt = Math.max(lastBuy, sinceTs || 0);
   const hoursSinceBuy = buyAt ? (now - buyAt) / 3600000 : Infinity;
   const avgPct = lastNAvgPct(state.closedTrades, needN);
   if (avgPct !== null && avgPct < threshold) {
     return { action: 'tighten', reason: `last ${needN} closed trades average ${r2(avgPct)}% after costs (below ${threshold}%)`, avgPct, hoursSinceBuy };
   }
   if (!buyAt || (now - buyAt) >= noBuyMs) {
-    return { action: 'loosen', reason: buyAt ? `no paper buy in ${r2(hoursSinceBuy)} h (threshold ${cfg.noBuyHours} h)` : 'no paper buy yet', avgPct, hoursSinceBuy };
+    return { action: 'loosen', reason: lastBuy ? `no paper buy in ${r2(hoursSinceBuy)} h (threshold ${cfg.noBuyHours} h)` : (buyAt ? `no paper buy in the ${r2(hoursSinceBuy)} h since the test started` : 'no paper buy yet'), avgPct, hoursSinceBuy };
   }
-  return { action: 'hold', reason: `last buy ${r2(hoursSinceBuy)} h ago, not enough losing trades to tighten`, avgPct, hoursSinceBuy };
+  return { action: 'hold', reason: lastBuy && lastBuy >= buyAt ? `last buy ${r2(hoursSinceBuy)} h ago, not enough losing trades to tighten` : `test started ${r2(hoursSinceBuy)} h ago (< ${cfg.noBuyHours} h), no losing streak to tighten`, avgPct, hoursSinceBuy };
 }
 
 function forbiddenFieldsTouched(before, after) {

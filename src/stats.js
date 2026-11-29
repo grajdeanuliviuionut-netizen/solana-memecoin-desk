@@ -2,7 +2,7 @@
 /** Stats, CSV export and the Performance agent's analysis — pure functions. */
 const { r2, r4 } = require('./rules');
 
-const EXIT_REASONS = ['TAKE_PROFIT', 'STOP_LOSS', 'PROFIT_LOCK', 'BOUNCE_FAILED', 'TIME_LIMIT', 'QUOTE_FAILED'];
+const EXIT_REASONS = ['TAKE_PROFIT', 'STOP_LOSS', 'PROFIT_LOCK', 'BOUNCE_FAILED', 'TIME_LIMIT', 'QUOTE_FAILED', 'NOT_UP', 'RANGE_MID', 'TRAIL_STOP'];
 
 function computeStats(trades) {
   const n = trades.length;
@@ -75,7 +75,20 @@ const CSV_COLUMNS = [
   ['entry_age_days', (t) => t.entry && t.entry.ageDays],
   ['approved_by', (t) => (t.approvedBy || []).join(' ')],
   ['vetoed_by', (t) => (t.vetoedBy || []).join(' ')],
-  ['ai_note', (t) => t.aiNote || '']
+  ['ai_note', (t) => t.aiNote || ''],
+  // 7-day strategy test (appended so older column positions stay the same)
+  ['legacy', (t) => (t.legacy ? 'yes' : 'no')],
+  ['partial_sells', (t) => (t.partials || []).length],
+  ['partial_sell_sol', (t) => r4((t.partials || []).reduce((a, p) => a + (p.sol || 0), 0))],
+  ['entry_drop_pct', (t) => t.entry && t.entry.dropPct],
+  ['entry_volume_multiple', (t) => t.entry && t.entry.volumeMultiple],
+  ['entry_above_low_pct', (t) => t.entry && t.entry.aboveLowPct],
+  ['entry_range_pos_pct', (t) => t.entry && t.entry.rangePosPct],
+  ['entry_range_width_pct', (t) => t.entry && t.entry.rangeWidthPct],
+  ['entry_range_mid', (t) => t.entry && t.entry.rangeMid],
+  ['entry_pool_age_min', (t) => t.entry && t.entry.poolAgeMin],
+  ['entry_txns_since_creation', (t) => t.entry && t.entry.txnsSinceCreation],
+  ['entry_buy_sell_ratio', (t) => t.entry && t.entry.buySellRatio]
 ];
 
 function tradesToCsv(trades) {
@@ -165,5 +178,29 @@ function statsByStrategy(trades) {
   return out;
 }
 
-module.exports = { computeStats, statsByStrategy, tradesToCsv, performanceReview, EXIT_REASONS };
+/**
+ * Per-strategy results for the 7-day test (one shared wallet, P&L accounted per strategy).
+ * closed/open: all trades; test: state.test; names: strategies to report. Legacy trades are excluded.
+ */
+function strategyResults(closed, open, test, names, isToday) {
+  const tagOf = (t) => t.strategy || (t.entry && t.entry.strategy) || 'pullback';
+  const inTest = (t) => Boolean(test && !t.legacy && t.openedAt >= test.startedAt);
+  const out = {};
+  for (const k of names) {
+    const c = (closed || []).filter((t) => inTest(t) && tagOf(t) === k);
+    const o = (open || []).filter((t) => inTest(t) && tagOf(t) === k);
+    const st = computeStats(c);
+    out[k] = Object.assign(st, {
+      pnlSol: st.totalSol,
+      avgPnlSolPerTrade: c.length ? r4(st.totalSol / c.length) : null,
+      today: computeStats(c.filter((t) => isToday(t.closedAt))),
+      openTrades: o.length,
+      solInTrades: r4(o.reduce((a, t) => a + (t.sizeSol || 0), 0)),
+      openPnlSol: r4(o.reduce((a, t) => a + (t.pnlSol || 0), 0))
+    });
+  }
+  return out;
+}
+
+module.exports = { computeStats, statsByStrategy, strategyResults, tradesToCsv, performanceReview, EXIT_REASONS };
 
