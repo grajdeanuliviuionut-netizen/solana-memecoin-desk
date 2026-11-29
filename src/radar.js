@@ -25,10 +25,12 @@ function coinStage(m, history, now, cfg) {
   const t = R.checkTrend(m, history, cfg, now);
   if (!t.pass) return { stage: 1, blocker: t.reason };
   const p = R.checkPullback(m, history, cfg, now);
+  const b = p.pass ? R.checkBounce(m, history, cfg, now) : { pass: false, reason: p.reason, numbers: p.numbers };
+  if (p.pass && b.pass) return { stage: 4, blocker: 'passed pullback+bounce – Risk, Safety and Cost check next', pullbackPct: p.numbers.pullbackPct, strategy: 'pullback' };
+  const mo = R.checkMomentum(m, history, cfg, now);
+  if (mo.pass) return { stage: 4, blocker: mo.reason + ' – Risk, Safety and Cost check next', pullbackPct: mo.numbers.pullbackPct, strategy: 'momentum' };
   if (!p.pass) return { stage: 2, blocker: p.reason, pullbackPct: p.numbers.pullbackPct };
-  const b = R.checkBounce(m, history, cfg, now);
-  if (!b.pass) return { stage: 3, blocker: b.reason, pullbackPct: p.numbers.pullbackPct };
-  return { stage: 4, blocker: 'passed chart rules – Risk, Safety and Cost check next', pullbackPct: p.numbers.pullbackPct };
+  return { stage: 3, blocker: b.reason, pullbackPct: p.numbers.pullbackPct };
 }
 
 function buildRadar(state, now = Date.now(), cfg = CONFIG.entry) {
@@ -41,7 +43,7 @@ function buildRadar(state, now = Date.now(), cfg = CONFIG.entry) {
     try { st = coinStage(m, h, now, cfg); } catch (e) { st = { stage: 0, blocker: 'check failed: ' + e.message }; }
     const chartStage = st.stage;
     const t = open.get(mint);
-    if (t) st = { stage: 5, blocker: `open paper trade (${R.r2(t.pnlPct)}% now)`, pullbackPct: st.pullbackPct };
+    if (t) st = { stage: 5, blocker: `open paper trade (${R.r2(t.pnlPct)}% now)`, pullbackPct: st.pullbackPct, strategy: t.strategy || (t.entry && t.entry.strategy) || st.strategy || 'pullback' };
     const recent = h.filter((x) => x[0] >= now - 120 * MIN);
     coins.push({
       mint,
@@ -51,6 +53,7 @@ function buildRadar(state, now = Date.now(), cfg = CONFIG.entry) {
       chartStage,
       blocker: st.blocker,
       pullbackPct: st.pullbackPct ?? null,
+      strategy: st.strategy || (st.stage === 5 ? (t.strategy || (t.entry && t.entry.strategy) || 'pullback') : null),
       priceUsd: m ? m.priceUsd : null,
       liquidityUsd: m ? m.liquidityUsd : null,
       volume24h: m ? m.volume24h : null,
@@ -81,7 +84,7 @@ function slimTrades(trades, limit = 300) {
     openedAt: new Date(t.openedAt).toISOString(), closedAt: new Date(t.closedAt).toISOString(),
     minutesHeld: R.r2((t.closedAt - t.openedAt) / MIN),
     sizeSol: t.sizeSol, pnlSol: R.r4(t.pnlSol), pnlPct: R.r2(t.pnlPct), peakPnlPct: R.r2(t.peakPnlPct),
-    exitReason: t.exitReason, exitNote: t.exitNote
+    exitReason: t.exitReason, exitNote: t.exitNote, strategy: t.strategy || (t.entry && t.entry.strategy) || 'pullback'
   }));
 }
 

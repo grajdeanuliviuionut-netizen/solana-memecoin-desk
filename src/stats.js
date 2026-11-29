@@ -40,6 +40,7 @@ function csvCell(v) {
 
 const CSV_COLUMNS = [
   ['coin', (t) => t.symbol],
+  ['strategy', (t) => t.strategy || (t.entry && t.entry.strategy) || 'pullback'],
   ['mint', (t) => t.mint],
   ['opened_utc', (t) => new Date(t.openedAt).toISOString()],
   ['closed_utc', (t) => new Date(t.closedAt).toISOString()],
@@ -152,4 +153,17 @@ function performanceReview(trades, allTrades, config, vetoCounts, label) {
   return { label, summary: lines, suggestions, note: 'Suggestions only. The Performance agent never changes the CONFIG.' };
 }
 
-module.exports = { computeStats, tradesToCsv, performanceReview, EXIT_REASONS };
+
+function statsByStrategy(trades) {
+  const groups = {};
+  for (const t of trades || []) {
+    const k = t.strategy || (t.entry && t.entry.strategy) || 'pullback';
+    (groups[k] || (groups[k] = [])).push(t);
+  }
+  const out = {};
+  for (const [k, list] of Object.entries(groups)) out[k] = computeStats(list);
+  return out;
+}
+
+module.exports = { computeStats, statsByStrategy, tradesToCsv, performanceReview, EXIT_REASONS };
+

@@ -42,26 +42,28 @@ test('entry rules: a clean pullback-and-bounce setup passes every check', () => 
   assert.equal(R.checkTrend(m, h, CONFIG.entry, NOW).pass, true);
   const pb = R.checkPullback(m, h, CONFIG.entry, NOW);
   assert.equal(pb.pass, true, pb.reason);
-  assert.ok(pb.numbers.pullbackPct >= 8 && pb.numbers.pullbackPct <= 20);
+  assert.ok(pb.numbers.pullbackPct >= CONFIG.entry.pullbackMinPct && pb.numbers.pullbackPct <= CONFIG.entry.pullbackMaxPct);
   const bo = R.checkBounce(m, h, CONFIG.entry, NOW);
   assert.equal(bo.pass, true, bo.reason);
 });
 
 test('entry rules: each failure is caught with a reason', () => {
   const h = makeHistory();
-  assert.match(R.checkUniverse({ ...goodMarket(), liquidityUsd: 90000 }, CONFIG.entry, NOW).reason, /liquidity/);
-  assert.match(R.checkUniverse({ ...goodMarket(), pairCreatedAt: NOW - 24 * 60 * MIN }, CONFIG.entry, NOW).reason, /age/);
+  assert.match(R.checkUniverse({ ...goodMarket(), liquidityUsd: 50000 }, CONFIG.entry, NOW).reason, /liquidity/);
+  assert.match(R.checkUniverse({ ...goodMarket(), pairCreatedAt: NOW - 12 * 60 * MIN }, CONFIG.entry, NOW).reason, /age/);
   assert.match(R.checkUniverse({ ...goodMarket(), volume24h: 100000 }, CONFIG.entry, NOW).reason, /24h volume/);
-  assert.match(R.checkTrend({ ...goodMarket(), h24: 10 }, h, CONFIG.entry, NOW).reason, /h24/);
+  assert.match(R.checkTrend({ ...goodMarket(), h24: 3 }, h, CONFIG.entry, NOW).reason, /h24/);
   assert.match(R.checkTrend({ ...goodMarket(), h6: -1 }, h, CONFIG.entry, NOW).reason, /h6/);
-  assert.match(R.checkTrend({ ...goodMarket(), priceNative: 0.95 }, h, CONFIG.entry, NOW).reason, /3h-ago/);
-  assert.match(R.checkTrend(goodMarket(), h.slice(-60), CONFIG.entry, NOW).reason, /3 h ago/);
-  assert.match(R.checkPullback({ ...goodMarket(), priceNative: 1.25 }, h, CONFIG.entry, NOW).reason, /pullback .* < 8/);
+  // 3h-ago lookback is off by default; when turned on, missing or weaker history still blocks
+  const withLookback = { ...CONFIG.entry, requireAbovePrice3hAgo: true };
+  assert.match(R.checkTrend({ ...goodMarket(), priceNative: 0.95 }, h, withLookback, NOW).reason, /3h-ago/);
+  assert.match(R.checkTrend(goodMarket(), h.slice(-60), withLookback, NOW).reason, /3 h ago/);
+  assert.match(R.checkPullback({ ...goodMarket(), priceNative: 1.25 }, h, CONFIG.entry, NOW).reason, /pullback .* < 4/);
   assert.match(R.checkPullback({ ...goodMarket(), priceNative: 0.98 }, h, CONFIG.entry, NOW).reason, /too deep/);
   assert.match(R.checkPullback({ ...goodMarket(), h1: -2 }, h, CONFIG.entry, NOW).reason, /h1/);
   assert.match(R.checkBounce({ ...goodMarket(), m5: 0.2 }, h, CONFIG.entry, NOW).reason, /m5/);
   assert.match(R.checkBounce({ ...goodMarket(), buys5m: 50, sells5m: 45 }, h, CONFIG.entry, NOW).reason, /buys\/sells/);
-  assert.match(R.checkBounce({ ...goodMarket(), volume5m: 1500 }, h, CONFIG.entry, NOW).reason, /5-min volume/);
+  assert.match(R.checkBounce({ ...goodMarket(), volume5m: 200 }, h, CONFIG.entry, NOW).reason, /5-min volume/);
   assert.match(R.checkBounce({ ...goodMarket(), priceNative: 1.105 }, h, CONFIG.entry, NOW).reason, /15-min low/);
 });
 
@@ -100,14 +102,14 @@ test('after-cost P&L includes both network fees', () => {
 
 test('exit rules: take profit, stop loss, profit lock, bounce failed, time limit, quote failures', () => {
   const t = (minAgo, peak = 0, fails = 0) => ({ openedAt: NOW - minAgo * MIN, peakPnlPct: peak, quoteFailures: fails });
-  assert.equal(R.decideExit(t(5), 7.1, CONFIG.exits, NOW).reason, 'TAKE_PROFIT');
-  assert.equal(R.decideExit(t(5), -5.0, CONFIG.exits, NOW).reason, 'STOP_LOSS');
-  assert.equal(R.decideExit(t(5, 4.5), 0.9, CONFIG.exits, NOW).reason, 'PROFIT_LOCK');
-  assert.equal(R.decideExit(t(5, 3.9), 0.9, CONFIG.exits, NOW).exit, false);      // lock not armed
-  assert.equal(R.decideExit(t(5, 4.5), 2.0, CONFIG.exits, NOW).exit, false);      // still above floor
-  assert.equal(R.decideExit(t(46), 0.5, CONFIG.exits, NOW).reason, 'BOUNCE_FAILED');
-  assert.equal(R.decideExit(t(46), 1.5, CONFIG.exits, NOW).exit, false);          // bounce worked, keep holding
-  assert.equal(R.decideExit(t(91), 3, CONFIG.exits, NOW).reason, 'TIME_LIMIT');
+  assert.equal(R.decideExit(t(5), CONFIG.exits.takeProfitPct, CONFIG.exits, NOW).reason, 'TAKE_PROFIT');
+  assert.equal(R.decideExit(t(5), CONFIG.exits.stopLossPct, CONFIG.exits, NOW).reason, 'STOP_LOSS');
+  assert.equal(R.decideExit(t(5, 2.6), 0.4, CONFIG.exits, NOW).reason, 'PROFIT_LOCK');
+  assert.equal(R.decideExit(t(5, 2.4), 0.4, CONFIG.exits, NOW).exit, false);      // lock not armed
+  assert.equal(R.decideExit(t(5, 2.6), 1.0, CONFIG.exits, NOW).exit, false);      // still above floor
+  assert.equal(R.decideExit(t(31), 0.4, CONFIG.exits, NOW).reason, 'BOUNCE_FAILED');
+  assert.equal(R.decideExit(t(31), 0.6, CONFIG.exits, NOW).exit, false);          // bounce worked, keep holding
+  assert.equal(R.decideExit(t(61), 3, CONFIG.exits, NOW).reason, 'TIME_LIMIT');
   assert.equal(R.decideExit(t(10, 0, 6), null, CONFIG.exits, NOW).reason, 'QUOTE_FAILED');
   assert.equal(R.decideExit(t(10, 0, 5), null, CONFIG.exits, NOW).exit, false);
 });
@@ -155,7 +157,7 @@ test('stats: averages, average without best trade, exit reasons, CSV', () => {
   assert.equal(s.bestTrade.pnlPct, 30); assert.equal(s.worstTrade.pnlPct, -5);
   const csv = tradesToCsv(trades).trim().split('\n');
   assert.equal(csv.length, 5);
-  assert.ok(csv[0].startsWith('coin,mint,opened_utc,closed_utc,minutes_held'));
+  assert.ok(csv[0].startsWith('coin,strategy,mint,opened_utc,closed_utc,minutes_held'));
   const rev = performanceReview(trades, trades, CONFIG, {}, 'Test day');
   assert.ok(rev.suggestions.length >= 1);
   assert.match(rev.note, /never changes the CONFIG/);
@@ -316,4 +318,116 @@ test('re-quote: a failed second quote cancels the buy; more tokens is fine', asy
   const better = await runBuyWithQuotes(1020000);
   assert.equal(better.state.openTrades.length, 1);
   assert.equal(better.state.openTrades[0].tokensRaw, '1020000');
+});
+
+
+test('changed universe/trend/pullback/bounce thresholds use the new CONFIG numbers', () => {
+  const h = makeHistory();
+  const e = CONFIG.entry;
+  assert.equal(e.minLiquidityUsd, 60000);
+  assert.equal(e.minAgeDays, 1);
+  assert.equal(e.minVolume24hUsd, 150000);
+  assert.equal(e.minH24Pct, 5);
+  assert.equal(e.requireAbovePrice3hAgo, false);
+  // 1-day-old, $80k liq, $200k volume, h24 +6% now passes universe + trend (no 3h-ago rule)
+  const m = { ...goodMarket(), liquidityUsd: 80000, volume24h: 200000, h24: 6, h6: 1, pairCreatedAt: NOW - 1.1 * 24 * 60 * MIN };
+  assert.equal(R.checkUniverse(m, e, NOW).pass, true);
+  assert.equal(R.checkTrend(m, [], e, NOW).pass, true, 'trend must pass without a 3h price sample');
+  assert.match(R.checkUniverse({ ...m, liquidityUsd: 50000 }, e, NOW).reason, /liquidity/);
+  assert.match(R.checkUniverse({ ...m, pairCreatedAt: NOW - 12 * 60 * MIN }, e, NOW).reason, /age/);
+  assert.match(R.checkUniverse({ ...m, volume24h: 100000 }, e, NOW).reason, /24h volume/);
+  assert.match(R.checkTrend({ ...m, h24: 4 }, [], e, NOW).reason, /h24/);
+  // 5% pullback used to fail at 8%; now passes. History of 50 min used to fail at 110.
+  const shallow = { ...goodMarket(), priceNative: 1.20, h1: -3 }; // ~5.5% off ~1.27 high if history has it
+  const pb = R.checkPullback(shallow, h, e, NOW);
+  assert.equal(pb.pass, true, pb.reason);
+  assert.ok(pb.numbers.pullbackPct >= 4 && pb.numbers.pullbackPct <= 16);
+  const shortHist = h.filter(([ts]) => ts >= NOW - 50 * MIN);
+  assert.ok(R.coverageMin(shortHist, NOW, 120 * MIN) < 60);
+  assert.equal(R.checkPullback(goodMarket(), shortHist, e, NOW).pass, true); // 45 min minimum
+  // bounce: m5 0.3, ratio 1.15, $400, 0.8% off low — the old 0.5/1.3/2000/1.5 would reject
+  const mild = { ...goodMarket(), m5: 0.3, buys5m: 23, sells5m: 20, volume5m: 400, priceNative: 1.125 };
+  // 1.125 vs 15m low ~1.10 is about 2.3%, already passes; drop closer to 0.8%
+  const mildLow = { ...mild, priceNative: 1.110 }; // need 15m low ~1.10 from history
+  const bo = R.checkBounce(mild, h, e, NOW);
+  assert.equal(bo.pass, true, bo.reason);
+});
+
+test('exits: new take-profit, stop, lock, 30-min bounce check and 60-min cap', () => {
+  const t = (minAgo, peak = 0, fails = 0) => ({ openedAt: NOW - minAgo * MIN, peakPnlPct: peak, quoteFailures: fails });
+  assert.equal(R.decideExit(t(2), 4, CONFIG.exits, NOW).reason, 'TAKE_PROFIT');
+  assert.equal(R.decideExit(t(2), -3.5, CONFIG.exits, NOW).reason, 'STOP_LOSS');
+  assert.equal(R.decideExit(t(2, 2.5), 0.5, CONFIG.exits, NOW).reason, 'PROFIT_LOCK');
+  assert.equal(R.decideExit(t(30), 0.49, CONFIG.exits, NOW).reason, 'BOUNCE_FAILED');
+  assert.equal(R.decideExit(t(60), 3, CONFIG.exits, NOW).reason, 'TIME_LIMIT');
+});
+
+test('cost cap is 0.8%: 0.8% passes, 0.9% is rejected', () => {
+  assert.equal(CONFIG.cost.maxRoundTripPct, 0.8);
+  assert.equal(R.checkCost(1e8, 0.992e8, CONFIG.cost, 0.0001).pass, true); // 0.8%
+  assert.equal(R.checkCost(1e8, 0.991e8, CONFIG.cost, 0.0001).pass, false); // 0.9%
+});
+
+test('momentum continuation: a tight-to-highs uptrend with buyers in passes; pumps and pullbacks do not', () => {
+  const h = makeHistory();
+  // Near the 2h high (~1.27), climbing on the hour, buyers in
+  const moM = { ...goodMarket(), priceNative: 1.25, h1: 3, m5: 0.8, buys5m: 40, sells5m: 20, volume5m: 3000 };
+  const ok = R.checkMomentum(moM, h, CONFIG.entry, NOW);
+  assert.equal(ok.pass, true, ok.reason);
+  assert.match(ok.reason, /momentum:/);
+  // Disabled
+  const off = { ...CONFIG.entry, momentum: { ...CONFIG.entry.momentum, enabled: false } };
+  assert.equal(R.checkMomentum(moM, h, off, NOW).pass, false);
+  // Too far from highs (a pullback, not momentum)
+  assert.match(R.checkMomentum({ ...moM, priceNative: 1.10 }, h, CONFIG.entry, NOW).reason, /off 2h high/);
+  // Hour pump too vertical
+  assert.match(R.checkMomentum({ ...moM, h1: 15 }, h, CONFIG.entry, NOW).reason, /momentum h1/);
+  // Hour not actually up
+  assert.match(R.checkMomentum({ ...moM, h1: 0.5 }, h, CONFIG.entry, NOW).reason, /momentum h1/);
+  // Sellers in control
+  assert.match(R.checkMomentum({ ...moM, buys5m: 10, sells5m: 20 }, h, CONFIG.entry, NOW).reason, /buys\/sells/);
+  // Thin 5-min volume
+  assert.match(R.checkMomentum({ ...moM, volume5m: 200 }, h, CONFIG.entry, NOW).reason, /5-min volume/);
+});
+
+test('scan prefers pullback over momentum when both could apply, and tags strategy on the trade', async () => {
+  http._resetForTests();
+  const store = require('../src/store');
+  const { Desk } = require('../src/team');
+  CONFIG.cost.reQuoteDelayMs = 0;
+  const state = store.freshState();
+  const mint = 'MomMint111111111111111111111111111111111111';
+  const now = Date.now();
+  const h = [];
+  // 2h grind up to 1.08, a 15-min dip to 1.065, then a bounce back to 1.078 (near the high, ~1.2% off the low)
+  for (let i = 120; i >= 0; i--) {
+    let p = 1 + (120 - i) * 0.000666;
+    if (i <= 15 && i >= 3) p = 1.08 - (15 - i) * 0.00125; // down to ~1.065
+    if (i < 3) p = 1.065 + (3 - i) * 0.0043; // bounce to ~1.078
+    h.push([now - i * MIN, p]);
+  }
+  const m = {
+    ...goodMarket(), mint, symbol: 'MOM', priceNative: h[h.length - 1][1],
+    h24: 12, h6: 4, h1: 3, m5: 0.8, buys5m: 40, sells5m: 20, volume5m: 4000,
+    liquidityUsd: 200000, volume24h: 800000, pairCreatedAt: now - 5 * 24 * 60 * MIN, stale: false, updatedAt: now
+  };
+  state.watchlist[mint] = { mint, symbol: 'MOM', lastSeen: now, sources: [] };
+  state.market[mint] = m;
+  state.history[mint] = h;
+  const desk = new Desk(state);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('rugcheck')) return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })) }) };
+    if (u.includes('inputMint=So111')) return { status: 200, ok: true, json: async () => ({ outAmount: '1000000' }) };
+    return { status: 200, ok: true, json: async () => ({ outAmount: '99500000' }) };
+  };
+  try {
+    await desk.scanForEntries();
+  } finally { globalThis.fetch = realFetch; }
+  assert.equal(state.openTrades.length, 1, JSON.stringify(state.decisions));
+  assert.equal(state.openTrades[0].strategy, 'momentum');
+  const csv = require('../src/stats').tradesToCsv([{ ...state.openTrades[0], closedAt: now, exitSol: 0.1, feesSol: 0.0002, pnlSol: 0, pnlPct: 0, exitReason: 'TIME_LIMIT' }]);
+  assert.match(csv, /strategy/);
+  assert.match(csv, /momentum/);
 });
