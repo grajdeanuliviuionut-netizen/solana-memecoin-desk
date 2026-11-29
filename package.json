@@ -10,6 +10,7 @@
     "probe": "node scripts/probe.js"
   },
   "dependencies": {
+    "@noble/curves": "^1.9.7",
     "express": "^4.21.2"
   },
   "engines": {

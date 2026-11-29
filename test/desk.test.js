@@ -431,3 +431,231 @@ test('scan prefers pullback over momentum when both could apply, and tags strate
   assert.match(csv, /strategy/);
   assert.match(csv, /momentum/);
 });
+
+// ---------- on-curve / PDA ----------
+const { isOnCurve, decodeBase58 } = require('../src/oncurve');
+
+test('isOnCurve: ordinary wallets are on-curve, known AMM PDAs are not (no keys involved)', () => {
+  assert.equal(decodeBase58('11111111111111111111111111111111').length, 32);
+  assert.equal(isOnCurve('9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM'), true);
+  assert.equal(isOnCurve('51yZyDSnec4xnUv7XLRVYcDyV4x3wUtzrDcRaYbmQU5j'), true);
+  assert.equal(isOnCurve('5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1'), false); // Raydium authority PDA
+  assert.equal(isOnCurve('not-a-key'), false);
+});
+
+const { fetchSafetyFromRpc, rugcheckErrorText } = require('../src/safety-rpc');
+const { fetchJson } = require('../src/http');
+
+function rpcFetch(handler) {
+  return async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    const result = handler(body.method, body.params || []);
+    return { status: 200, ok: true, json: async () => ({ jsonrpc: '2.0', id: 1, result }) };
+  };
+}
+
+const PDA = '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1';
+const WALLET = '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM';
+const WALLET2 = '51yZyDSnec4xnUv7XLRVYcDyV4x3wUtzrDcRaYbmQU5j';
+
+test('RPC safety fallback: excludes off-curve owners, counts unknown owners, applies the 35% rule', async () => {
+  http._resetForTests();
+  const supply = 10000;
+  const largest = [
+    { address: 'PdaVault1111111111111111111111111111111', amount: '3000' }, // 30% PDA
+    { address: 'User11111111111111111111111111111111111', amount: '800' },  // 8%
+    { address: 'Unknown11111111111111111111111111111111', amount: '700' }, // 7% unknown owner
+    { address: 'User21111111111111111111111111111111111', amount: '600' }  // 6%
+  ];
+  const accounts = {
+    PdaVault1111111111111111111111111111111: { data: { parsed: { info: { owner: PDA } } } },
+    User11111111111111111111111111111111111: { data: { parsed: { info: { owner: WALLET } } } },
+    User21111111111111111111111111111111111: { data: { parsed: { info: { owner: WALLET2 } } } }
+    // Unknown... missing
+  };
+  const fake = rpcFetch((method, params) => {
+    if (method === 'getAccountInfo') return { value: { data: { parsed: { info: { mintAuthority: null, freezeAuthority: null } } } } };
+    if (method === 'getTokenSupply') return { value: { amount: String(supply) } };
+    if (method === 'getTokenLargestAccounts') return { value: largest };
+    if (method === 'getMultipleAccounts') return { value: params[0].map((a) => accounts[a] || null) };
+    throw new Error('unexpected ' + method);
+  });
+  const fb = await fetchSafetyFromRpc('Mint111111111111111111111111111111111', (url, opts) => fetchJson(url, Object.assign({}, opts, { fetchImpl: fake, retries: 0 })), CONFIG.safety);
+  assert.equal(fb.ok, true, fb.error);
+  assert.equal(fb.report.source, 'solana-rpc');
+  assert.equal(fb.report.pdaExcludedCount, 1);
+  assert.equal(fb.report.unknownOwnerCount, 1);
+  const safety = R.checkSafety(fb.report, CONFIG.safety);
+  assert.equal(safety.pass, true, safety.reason);
+  // remaining holders 8%+7%+6% = 21%, not the raw 30%+8%+7%+6%
+  assert.equal(safety.numbers.top10HolderPct, 21);
+  assert.match(fb.log, /unknown owners/);
+});
+
+test('RPC safety fallback: mint authority still present is a veto; RPC failure is reported', async () => {
+  http._resetForTests();
+  const minted = rpcFetch((method) => {
+    if (method === 'getAccountInfo') return { value: { data: { parsed: { info: { mintAuthority: WALLET, freezeAuthority: null } } } } };
+    if (method === 'getTokenSupply') return { value: { amount: '1000' } };
+    if (method === 'getTokenLargestAccounts') return { value: [{ address: 'User11111111111111111111111111111111111', amount: '100' }] };
+    if (method === 'getMultipleAccounts') return { value: [{ data: { parsed: { info: { owner: WALLET } } } }] };
+    return null;
+  });
+  const fb = await fetchSafetyFromRpc('MintMintMintMintMintMintMintMintMintMin', (url, opts) => fetchJson(url, Object.assign({}, opts, { fetchImpl: minted, retries: 0 })), CONFIG.safety);
+  assert.equal(fb.ok, true);
+  const safety = R.checkSafety(fb.report, CONFIG.safety);
+  assert.equal(safety.pass, false);
+  assert.match(safety.reason, /mint authority/);
+
+  http._resetForTests();
+  const dead = async () => ({ status: 500, ok: false, json: async () => ({ error: 'rpc down' }) });
+  const bad = await fetchSafetyFromRpc('MintMintMintMintMintMintMintMintMintMin', (url, opts) => fetchJson(url, Object.assign({}, opts, { fetchImpl: dead, retries: 0 })), CONFIG.safety);
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /getAccountInfo/);
+});
+
+test('RugCheck error text includes the API body (e.g. unable to generate report)', () => {
+  const text = rugcheckErrorText({ error: 'HTTP 400: unable to generate report', data: { error: 'unable to generate report' } });
+  assert.match(text, /unable to generate report/);
+});
+
+test('SAFETY in the Desk: RugCheck failure falls back to RPC and logs the source; both failing vetoes', async () => {
+  http._resetForTests();
+  const store = require('../src/store');
+  const { Desk } = require('../src/team');
+  CONFIG.cost.reQuoteDelayMs = 0;
+  const state = store.freshState();
+  const mint = 'FallMint1111111111111111111111111111111111';
+  const now = Date.now();
+  state.watchlist[mint] = { mint, symbol: 'FALL', lastSeen: now, sources: [] };
+  state.market[mint] = { ...goodMarket(), mint, symbol: 'FALL' };
+  const desk = new Desk(state);
+  const fakeCheck = { pass: true, reason: 'ok', numbers: { pullbackPct: 12, aboveLow15mPct: 2, ageDays: 10, vs3hPct: 12 } };
+
+  let rpcCalls = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('rugcheck')) return { status: 400, ok: false, json: async () => ({ error: 'unable to generate report' }) };
+    if (u.includes('mainnet-beta.solana.com') || u.includes('solana.com')) {
+      rpcCalls++;
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      if (body.method === 'getAccountInfo') return { status: 200, ok: true, json: async () => ({ result: { value: { data: { parsed: { info: { mintAuthority: null, freezeAuthority: null } } } } } }) };
+      if (body.method === 'getTokenSupply') return { status: 200, ok: true, json: async () => ({ result: { value: { amount: '1000' } } }) };
+      if (body.method === 'getTokenLargestAccounts') return { status: 200, ok: true, json: async () => ({ result: { value: [{ address: 'User11111111111111111111111111111111111', amount: '100' }] } }) };
+      if (body.method === 'getMultipleAccounts') return { status: 200, ok: true, json: async () => ({ result: { value: [{ data: { parsed: { info: { owner: WALLET } } } }] } }) };
+    }
+    if (u.includes('inputMint=So111')) return { status: 200, ok: true, json: async () => ({ outAmount: '1000000' }) };
+    return { status: 200, ok: true, json: async () => ({ outAmount: '99500000' }) };
+  };
+  try {
+    await desk.chiefConsider({ mint, universe: fakeCheck, trend: fakeCheck, pullback: fakeCheck, bounce: fakeCheck, strategy: 'pullback' });
+  } finally { globalThis.fetch = realFetch; }
+  assert.ok(rpcCalls >= 1);
+  assert.ok(state.chat.some((m) => m.from === 'SAFETY' && /RugCheck failed/.test(m.text) && /unable to generate report/.test(m.text)));
+  assert.ok(state.chat.some((m) => m.from === 'SAFETY' && /using Solana RPC fallback/.test(m.text)));
+  assert.equal(state.openTrades.length, 1, JSON.stringify(state.decisions));
+  const src = state.openTrades[0].entry && state.rugcheckCache[mint];
+  assert.equal(state.rugcheckCache[mint].report.source, 'solana-rpc');
+
+  // both fail
+  http._resetForTests();
+  const state2 = store.freshState();
+  state2.watchlist[mint] = { mint, symbol: 'FALL', lastSeen: now, sources: [] };
+  state2.market[mint] = { ...goodMarket(), mint, symbol: 'FALL' };
+  const desk2 = new Desk(state2);
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('rugcheck')) return { status: 400, ok: false, json: async () => ({ error: 'unable to generate report' }) };
+    if (u.includes('solana.com')) return { status: 500, ok: false, json: async () => ({ error: 'down' }) };
+    return { status: 200, ok: true, json: async () => ({}) };
+  };
+  try {
+    await desk2.chiefConsider({ mint, universe: fakeCheck, trend: fakeCheck, pullback: fakeCheck, bounce: fakeCheck, strategy: 'pullback' });
+  } finally { globalThis.fetch = realFetch; }
+  assert.equal(state2.openTrades.length, 0);
+  assert.equal(state2.decisions[state2.decisions.length - 1].decision, 'veto');
+  assert.match(state2.decisions[state2.decisions.length - 1].reason, /SAFETY vetoed/);
+});
+
+// ---------- TUNER ----------
+const tuner = require('../src/tuner');
+
+function restoreEntry(snap) {
+  for (const [path, val] of Object.entries(snap)) tuner.setPath(CONFIG.entry, path, val);
+}
+
+test('TUNER decide: loosens when there is no buy in 3 h; tightens when last 10 average is negative (tighten wins)', () => {
+  const now = NOW;
+  const cfg = CONFIG.tuner;
+  const empty = { openTrades: [], closedTrades: [] };
+  assert.equal(tuner.decideTuner(empty, now, cfg).action, 'loosen');
+  const recentBuy = { openTrades: [], closedTrades: [{ openedAt: now - 30 * MIN, pnlPct: 1 }] };
+  assert.equal(tuner.decideTuner(recentBuy, now, cfg).action, 'hold');
+  const losers = [];
+  for (let i = 0; i < 10; i++) losers.push({ openedAt: now - 4 * 60 * MIN, closedAt: now - 3 * 60 * MIN, pnlPct: -1 });
+  const both = { openTrades: [], closedTrades: losers }; // also no buy in 3h, but losers dominate
+  const d = tuner.decideTuner(both, now, cfg);
+  assert.equal(d.action, 'tighten');
+  assert.ok(d.avgPct < 0);
+});
+
+test('TUNER steps honour floors and ceilings and never touch the cost cap, risk or trade size', () => {
+  const knobs = CONFIG.tuner.knobs;
+  assert.ok(knobs.every((k) => !/cost|risk|safety|tradeSize|mode/.test(k.path)));
+  const start = tuner.snapshot(CONFIG.entry, knobs);
+  // loosen all the way
+  let overrides = { ...start };
+  for (let i = 0; i < 30; i++) {
+    tuner.applyOverrides(CONFIG.entry, overrides, knobs);
+    const step = tuner.takeStep(CONFIG.entry, knobs, 'loosen');
+    overrides = step.overrides;
+  }
+  tuner.applyOverrides(CONFIG.entry, overrides, knobs);
+  assert.equal(CONFIG.entry.minLiquidityUsd, 40000);
+  assert.equal(CONFIG.entry.minVolume24hUsd, 75000);
+  assert.equal(CONFIG.entry.pullbackMinPct, 3);
+  assert.equal(CONFIG.entry.minBuySellRatio5m, 1.05);
+  assert.equal(CONFIG.cost.maxRoundTripPct, 0.8);
+  assert.equal(CONFIG.paper.tradeSizeSol, 0.1);
+  assert.equal(CONFIG.risk.maxOpenTrades, 3);
+  assert.equal(CONFIG.risk.dailyLossLimitSol, -0.2);
+  assert.equal(CONFIG.mode, 'PAPER');
+  // tighten all the way
+  for (let i = 0; i < 40; i++) {
+    const step = tuner.takeStep(CONFIG.entry, knobs, 'tighten');
+    tuner.applyOverrides(CONFIG.entry, step.overrides, knobs);
+  }
+  assert.equal(CONFIG.entry.minLiquidityUsd, 150000);
+  assert.equal(CONFIG.entry.pullbackMinPct, 8);
+  assert.equal(CONFIG.entry.momentum.h1MaxPct, 8);
+  assert.equal(CONFIG.cost.maxRoundTripPct, 0.8);
+  restoreEntry(start);
+  assert.equal(CONFIG.entry.minLiquidityUsd, start.minLiquidityUsd);
+});
+
+test('TUNER agent writes old → new in the team chat and reapplies overrides on restart', () => {
+  const store = require('../src/store');
+  const { Desk } = require('../src/team');
+  const snap = tuner.snapshot(CONFIG.entry, CONFIG.tuner.knobs);
+  try {
+    const state = store.freshState();
+    const beforeLiq = CONFIG.entry.minLiquidityUsd;
+    const desk = new Desk(state);
+    desk.runTuner(NOW + 4 * 60 * MIN); // no buys at all → loosen
+    assert.ok(state.chat.some((m) => m.from === 'TUNER' && /Loosened one step/.test(m.text) && /minLiquidityUsd/.test(m.text) && /→/.test(m.text)));
+    assert.ok(CONFIG.entry.minLiquidityUsd < beforeLiq);
+    assert.equal(state.tuner.overrides.minLiquidityUsd, CONFIG.entry.minLiquidityUsd);
+    const saved = state.tuner.overrides;
+    // restart: first reset to file defaults, then a new Desk must reapply
+    restoreEntry(snap);
+    assert.equal(CONFIG.entry.minLiquidityUsd, snap.minLiquidityUsd);
+    const state2 = store.freshState();
+    state2.tuner.overrides = saved;
+    const desk2 = new Desk(state2);
+    assert.equal(CONFIG.entry.minLiquidityUsd, saved.minLiquidityUsd);
+    assert.equal(desk2.status().config.entry.minLiquidityUsd, saved.minLiquidityUsd);
+  } finally {
+    restoreEntry(snap);
+  }
+});
