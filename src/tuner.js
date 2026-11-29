@@ -82,7 +82,7 @@ function lastNAvgPct(closed, n) {
  * Decide loosen / tighten / hold. Tightening wins if both conditions fire.
  * Returns { action, reason, avgPct, hoursSinceBuy }.
  */
-function decideTuner(state, now, cfg, sinceTs = 0) {
+function decideTuner(state, now, cfg, sinceTs = 0, opts = {}) {
   const noBuyMs = (cfg.noBuyHours || 3) * 3600 * 1000;
   const needN = cfg.tightenAfterTrades || 10;
   const threshold = cfg.tightenIfAvgPctBelow ?? 0;
@@ -90,9 +90,19 @@ function decideTuner(state, now, cfg, sinceTs = 0) {
   const lastBuy = lastBuyAt(state);
   const buyAt = Math.max(lastBuy, sinceTs || 0);
   const hoursSinceBuy = buyAt ? (now - buyAt) / 3600000 : Infinity;
-  const avgPct = lastNAvgPct(state.closedTrades, needN);
+  const closed = state.closedTrades || [];
+  // tighten as soon as tightenMinTrades (default: tightenAfterTrades) closed trades exist, over the last <= tightenAfterTrades
+  const minN = Math.min(cfg.tightenMinTrades || needN, needN);
+  const useN = Math.min(closed.length, needN);
+  const avgPct = closed.length >= minN ? lastNAvgPct(closed, useN) : null;
   if (avgPct !== null && avgPct < threshold) {
-    return { action: 'tighten', reason: `last ${needN} closed trades average ${r2(avgPct)}% after costs (below ${threshold}%)`, avgPct, hoursSinceBuy };
+    return { action: 'tighten', reason: `last ${useN} closed trades average ${r2(avgPct)}% after costs (below ${threshold}%)`, avgPct, hoursSinceBuy };
+  }
+  // never loosen a strategy that is losing after costs, or one that is paused by its loss streak
+  if (opts.paused) return { action: 'hold', reason: 'strategy is paused by its loss streak; not loosening', avgPct, hoursSinceBuy };
+  if (cfg.noLoosenIfLosing && closed.length >= 2) {
+    const all = lastNAvgPct(closed, Math.min(closed.length, needN));
+    if (all !== null && all < threshold) return { action: 'hold', reason: `losing after costs (last ${Math.min(closed.length, needN)} trades average ${r2(all)}%); not loosening`, avgPct: all, hoursSinceBuy };
   }
   if (!buyAt || (now - buyAt) >= noBuyMs) {
     return { action: 'loosen', reason: lastBuy ? `no paper buy in ${r2(hoursSinceBuy)} h (threshold ${cfg.noBuyHours} h)` : (buyAt ? `no paper buy in the ${r2(hoursSinceBuy)} h since the test started` : 'no paper buy yet'), avgPct, hoursSinceBuy };

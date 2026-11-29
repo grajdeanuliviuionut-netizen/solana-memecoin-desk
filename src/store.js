@@ -44,6 +44,7 @@ function freshState() {
     ranges: {},          // mint -> { at, high, low } 24h range for the RANGE strategy (GeckoTerminal hourly candles)
     rangeOwn: {},        // mint -> [[hourStartMs, high, low], ...] own hourly buckets (25 h)
     lastScan: null,
+    gateMemory: {},      // mint -> { until, scope, reason } recent structural gate failures (CONFIG.gateMemory)
     manualUnlocks: [],   // one-shot manual strategy unlocks already applied (CONFIG.manualUnlocks)
     lpCache: {},         // pool -> { at, info } LP lock/burn facts (FRESH), 60 s
     lpRejects: null,     // FRESH LP check: unique rejected pools + raw checks (see team.recordLpOutcome)
