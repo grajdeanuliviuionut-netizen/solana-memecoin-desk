@@ -93,8 +93,11 @@ function decideTuner(state, now, cfg, sinceTs = 0, opts = {}) {
   const closed = state.closedTrades || [];
   // tighten as soon as tightenMinTrades (default: tightenAfterTrades) closed trades exist, over the last <= tightenAfterTrades
   const minN = Math.min(cfg.tightenMinTrades || needN, needN);
-  const useN = Math.min(closed.length, needN);
-  const avgPct = closed.length >= minN ? lastNAvgPct(closed, useN) : null;
+  // opts.tightenClosed: the trades allowed to drive TIGHTENING (e.g. only fresh trades taken after the LP check went live).
+  // The loosen guard below still looks at every closed test trade, so dropping old trades can never cause a loosen.
+  const tClosed = Array.isArray(opts.tightenClosed) ? opts.tightenClosed : closed;
+  const useN = Math.min(tClosed.length, needN);
+  const avgPct = tClosed.length >= minN ? lastNAvgPct(tClosed, useN) : null;
   if (avgPct !== null && avgPct < threshold) {
     return { action: 'tighten', reason: `last ${useN} closed trades average ${r2(avgPct)}% after costs (below ${threshold}%)`, avgPct, hoursSinceBuy };
   }

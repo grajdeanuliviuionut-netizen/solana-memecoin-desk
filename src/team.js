@@ -1163,9 +1163,14 @@ class Desk {
         const mine = (t) => S.strategyOf(t) === k && !t.legacy && (!s.test || t.openedAt >= s.test.startedAt);
         const view = { openTrades: s.openTrades.filter(mine), closedTrades: s.closedTrades.filter(mine) };
         const cool = S.checkStrategyCooldown(this.stratRisk(k, now), now);
-        const decision = tuner.decideTuner(view, now, CONFIG.tuner, since, { paused: !cool.pass });
+        // judgeSince: only trades opened at/after this time may drive tightening (old trades stay in results/stats)
+        const judgeIso = (CONFIG.tuner.judgeSince || {})[k];
+        const judgeTs = judgeIso ? Date.parse(judgeIso) : 0;
+        const tightenClosed = judgeTs ? view.closedTrades.filter((t) => t.openedAt >= judgeTs) : undefined;
+        const decision = tuner.decideTuner(view, now, CONFIG.tuner, since, { paused: !cool.pass, tightenClosed });
+        if (judgeTs) decision.reason += ` [tightening judged on ${tightenClosed.length} trade(s) since ${judgeIso}]`;
         const rec = isPb ? s.tuner : (s.tuner.byStrategy[k] || (s.tuner.byStrategy[k] = { overrides: {}, lastRunAt: null, lastAction: null }));
-        if (!isPb) { rec.lastRunAt = new Date(now).toISOString(); rec.lastAction = decision.action; }
+        if (!isPb) { rec.lastRunAt = new Date(now).toISOString(); rec.lastAction = decision.action; rec.lastReason = decision.reason; if (judgeTs) { rec.judgeSince = judgeIso; rec.judgedTrades = tightenClosed.length; } }
         actions.push(`${k}:${decision.action}`);
         if (decision.action === 'hold') {
           this.say('TUNER', `[${k}] No change: ${decision.reason}.`, { strategy: k, hoursSinceBuy: decision.hoursSinceBuy === Infinity ? null : R.r2(decision.hoursSinceBuy), avgPct: decision.avgPct }, 'info');

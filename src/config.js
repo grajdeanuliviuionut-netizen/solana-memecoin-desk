@@ -206,7 +206,10 @@ const CONFIG = {
     tightenAfterTrades: 10,     // look at this many most recent closed trades
     tightenIfAvgPctBelow: 0,    // tighten one step if their average after-cost % is below this
     tightenMinTrades: 3,        // ...as soon as a strategy has 3 closed test trades (was: wait for 10)
-    noLoosenIfLosing: true,     // never loosen a strategy whose closed test trades average below 0% after costs (>= 2 trades), or while it is paused
+    noLoosenIfLosing: true,
+    // Only trades opened at/after these times may make the TUNER tighten a strategy. Older trades stay in results and stats
+    // (and still block loosening via noLoosenIfLosing). fresh: first LP-gated deploy, 29 Nov 2026 14:59 UK (GMT = UTC).
+    judgeSince: { fresh: '2026-11-29T14:59:00Z' },     // never loosen a strategy whose closed test trades average below 0% after costs (>= 2 trades), or while it is paused
     // Each hour, every listed knob moves one step. loosen:'down' means smaller is looser.
     // min = loosest allowed for 'down' knobs, tightest allowed for 'up' knobs (momentum h1 max).
     // max = tightest allowed for 'down' knobs, loosest allowed for 'up' knobs.

@@ -557,6 +557,32 @@ test('TUNER: tightens after 3 losing test trades, never loosens a losing or paus
   assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: [tr(2, 5), tr(1, 4)] }, now, cfg, since).action, 'loosen');
 });
 
+test('TUNER: fresh tightening is judged only on trades after the LP check went live; old trades stay in stats and still block loosening', async () => {
+  const cfg = CONFIG.tuner; const now = Date.parse('2026-11-29T20:00:00Z');
+  assert.equal(cfg.judgeSince.fresh, '2026-11-29T14:59:00Z');
+  const gate = Date.parse(cfg.judgeSince.fresh);
+  const tr = (pct, at) => ({ strategy: 'fresh', openedAt: at, closedAt: at + 60e3, pnlPct: pct, pnlSol: pct / 2000, symbol: 'X', mint: 'M' + at });
+  const old = [tr(-20.5, gate - 70 * 60e3), tr(-100.4, gate - 54 * 60e3), tr(-100.4, gate - 40 * 60e3), tr(-42, gate - 30 * 60e3)];
+  // pure: pre-gate rug losses alone no longer tighten, but they still block loosening
+  const d = tuner.decideTuner({ openTrades: [], closedTrades: old }, now, cfg, 0, { tightenClosed: [] });
+  assert.equal(d.action, 'hold'); assert.match(d.reason, /losing after costs/);
+  // 3 losing post-gate trades do tighten
+  const post = [tr(-5, gate + 3600e3), tr(-4, gate + 7200e3), tr(-6, gate + 9000e3)];
+  assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: old.concat(post) }, now, cfg, 0, { tightenClosed: post }).action, 'tighten');
+  await withDesk(async ({ desk, state }) => {
+    state.test.startedAt = gate - 3 * 3600e3;
+    state.closedTrades.push(...old, tr(-11.88, gate + 4 * 3600e3));
+    const fk = CONFIG.tuner.strategyKnobs.fresh;
+    const before = fk.map((k) => tuner.getPath(CONFIG.strategies.fresh, k.path));
+    desk.runTuner(now);
+    const rec = state.tuner.byStrategy.fresh;
+    assert.equal(rec.lastAction, 'hold', rec.lastReason);
+    assert.equal(rec.judgedTrades, 1); assert.equal(rec.judgeSince, cfg.judgeSince.fresh);
+    assert.deepEqual(fk.map((k) => tuner.getPath(CONFIG.strategies.fresh, k.path)), before, 'fresh overrides unchanged');
+    assert.equal(desk.status().strategies.fresh.trades, 5, 'old trades stay in the fresh results');
+  });
+});
+
 test('gate memory: structural safety failures and LP-not-locked pools are skipped for a while; other vetoes are not', async () => {
   await withDesk(async ({ desk, state, add }) => {
     const now = Date.now();
