@@ -8,7 +8,8 @@ const { CONFIG, SOL_MINT } = require('./config');
 const { fetchJson, sourceStatus, rateLine, isBackingOff } = require('./http');
 const store = require('./store');
 const R = require('./rules');
-const { computeStats, statsByStrategy, performanceReview } = require('./stats');
+const { computeStats, statsByStrategy, strategyResults, performanceReview } = require('./stats');
+const S = require('./strategies');
 const { chiefSecondOpinion } = require('./ai');
 const { fetchSafetyFromRpc, rugcheckErrorText } = require('./safety-rpc');
 const tuner = require('./tuner');
@@ -17,16 +18,16 @@ const MIN = 60 * 1000;
 
 const ROSTER = {
   CHIEF:       { title: 'Chief', job: 'Receives every report, has the final say on each buy (only if every required agent approved). Optional AI second opinion that can only block.' },
-  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min pulls GeckoTerminal trending + top-volume pools (3 pages), keeps a watch list of up to 200 base-token mints, drops coins unseen for 6 h.' },
+  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min pulls GeckoTerminal trending + top-volume pools (3 pages), keeps a watch list of up to 200 base-token mints, drops coins unseen for 6 h. Every 2 min reads one GeckoTerminal page (5-min trending pools, or new pools) for the FRESH watch list (pools up to 30 min old).' },
   MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
   TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
-  BOUNCE:      { title: 'Pullback & Bounce Detector', job: 'For uptrending coins, either a 4-16% pullback with a bounce, or a momentum-continuation setup near the 2-h highs. Tags the strategy on the trade.' },
-  RISK:        { title: 'Risk Manager', job: 'Coin hygiene (12 h re-trade, 3 d after stop loss) and account limits (max open, SOL in trades, daily loss, loss-streak pause, REVIEW NEEDED balance).' },
+  BOUNCE:      { title: 'Setup Detector', job: 'Runs the four test strategies on every coin: pullback (4-16% pullback with a bounce), flush rebound, big-coin range and fresh pools. Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
+  RISK:        { title: 'Risk Manager', job: 'Coin hygiene (6 h re-trade, 3 d after stop loss) and SHARED account limits (max 3 open, 0.3 SOL in trades, -0.2 SOL daily stop, REVIEW NEEDED below 1.5 SOL) plus each strategy\'s own 3-loss / 3-h pause.' },
   SAFETY:      { title: 'Safety Officer', job: 'RugCheck first (mint & freeze revoked, not rugged, top-10 holders without pools <= 35%). If RugCheck fails, the same facts are read from Solana public RPC, skipping off-curve (PDA) owners. If both fail, veto.' },
-  COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for 0.1 SOL then sell quote for those tokens; vetoes if the round trip costs > 1.2%.' },
+  COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for the strategy\'s size (0.1 SOL, fresh 0.05) then sell quote for those tokens; vetoes if the round trip costs more than the strategy\'s cap (0.8%, range 0.5%).' },
   EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks every open trade every 15 s with a fresh Jupiter sell quote, applies after-cost exits, books paper sells.' },
   PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG itself.' },
-  TUNER:       { title: 'Tuner', job: 'Once an hour, loosens entry knobs one step if there has been no paper buy in 3 hours, or tightens one step if the last 10 closed trades average below 0% after costs. Never touches risk, safety, the cost cap, trade size or paper mode.' }
+  TUNER:       { title: 'Tuner', job: 'Once an hour, per strategy: loosens that strategy\'s entry knobs one step if it has had no paper buy in 3 hours, or tightens one step if its last 10 closed trades average below 0% after costs. Each strategy has its own steps, floors and ceilings. Never touches risk, safety, cost caps, trade size or paper mode.' }
 };
 const REQUIRED_FOR_BUY = ['TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST'];
 
@@ -38,7 +39,15 @@ class Desk {
     if (!state.tuner) state.tuner = { overrides: {}, lastRunAt: null, lastAction: null, history: [] };
     if (!state.tuner.overrides) state.tuner.overrides = {};
     if (!Array.isArray(state.tuner.history)) state.tuner.history = [];
+    if (!state.tuner.byStrategy) state.tuner.byStrategy = {};
+    for (const k of ['strategyRisk', 'signals', 'freshWatch', 'ranges']) if (!state[k] || typeof state[k] !== 'object') state[k] = {};
+    if (!Array.isArray(state.signalsHourly)) state.signalsHourly = [];
     tuner.applyOverrides(CONFIG.entry, state.tuner.overrides, CONFIG.tuner.knobs);
+    for (const [k, knobs] of Object.entries(CONFIG.tuner.strategyKnobs || {})) {
+      const ov = state.tuner.byStrategy[k] && state.tuner.byStrategy[k].overrides;
+      if (ov && CONFIG.strategies[k]) tuner.applyOverrides(CONFIG.strategies[k], ov, knobs);
+    }
+    this.pendingTestStart = !state.test || state.test.id !== CONFIG.test.id;
     for (const [name, info] of Object.entries(ROSTER)) {
       const prev = state.agents[name] || {};
       state.agents[name] = {
@@ -50,7 +59,32 @@ class Desk {
         lastError: prev.lastError || null
       };
     }
+    if (this.pendingTestStart) this.startTest(Date.now());
   }
+
+  // ---------- 7-day strategy test ----------
+  // Every trade that exists before the test starts is tagged legacy and left out of the comparison.
+  startTest(now) {
+    const s = this.state;
+    let legacy = 0;
+    for (const t of s.closedTrades.concat(s.openTrades)) if (!t.legacy) { t.legacy = true; t.legacyNote = 'before the 4-strategy test'; legacy++; }
+    s.test = { id: CONFIG.test.id, startedAt: now, days: CONFIG.test.days, strategies: CONFIG.test.strategies.slice() };
+    s.strategyRisk = {}; s.signals = {}; s.signalsHourly = [];
+    s.risk.consecutiveLosses = 0; s.risk.cooldownUntil = 0; // the loss-streak pause is now per strategy
+    this.pendingTestStart = false;
+    this.say('CHIEF', `7-day strategy test started: ${CONFIG.test.strategies.join(', ')} side by side on ONE ${CONFIG.paper.startBalanceSol} SOL paper wallet (balance now ${R.r4(s.balanceSol)} SOL). Shared limits: max ${CONFIG.risk.maxOpenTrades} open, ${CONFIG.risk.dailyLossLimitSol} SOL daily stop, REVIEW NEEDED below ${CONFIG.risk.reviewBalanceSol} SOL. Each strategy has its own size, cost cap, exits, 3-loss / 3-h pause and TUNER limits. Momentum continuation retired. ${legacy} earlier trade(s) tagged legacy and left out of the comparison.`,
+      { test: s.test, legacyTrades: legacy }, 'info');
+  }
+
+  stratRisk(k, now = Date.now()) {
+    const s = this.state;
+    const day = store.utcDay(now);
+    const sr = s.strategyRisk[k] || (s.strategyRisk[k] = { consecutiveLosses: 0, cooldownUntil: 0, dayPnlSol: 0, day });
+    if (sr.day !== day) { sr.day = day; sr.dayPnlSol = 0; }
+    return sr;
+  }
+
+  stratCfg(k) { return CONFIG.strategies[k] || CONFIG.strategies.pullback; }
 
   // ---------- plumbing ----------
   save() { store.save(this.state); }
@@ -95,7 +129,8 @@ class Desk {
 
   riskSnapshot() {
     const s = this.state;
-    return { balanceSol: s.balanceSol, openTrades: s.openTrades, dayPnlSol: s.risk.dayPnlSol, cooldownUntil: s.risk.cooldownUntil };
+    // shared desk limits; the loss-streak pause is per strategy (see stratRisk / checkStrategyCooldown)
+    return { balanceSol: s.balanceSol, openTrades: s.openTrades, dayPnlSol: s.risk.dayPnlSol, cooldownUntil: 0 };
   }
 
   // ---------- SCOUT ----------
@@ -129,6 +164,12 @@ class Desk {
           else { s.watchlist[mint] = { mint, symbol, name, geckoPool: pool.attributes && pool.attributes.address, firstSeen: now, lastSeen: now, sources: [url.includes('trending') ? 'trending' : 'top-volume'] }; added++; }
         }
       }
+      // big-coin seeds for the RANGE strategy (no API call; always re-seen)
+      for (const [mint, symbol] of cfg.seedMints || []) {
+        const w = s.watchlist[mint];
+        if (w) { w.lastSeen = now; if (!w.sources.includes('seed')) w.sources.push('seed'); }
+        else { s.watchlist[mint] = { mint, symbol, name: symbol, firstSeen: now, lastSeen: now, sources: ['seed'] }; added++; }
+      }
       // expire + cap
       let dropped = 0;
       for (const [mint, w] of Object.entries(s.watchlist)) {
@@ -160,6 +201,92 @@ class Desk {
     }
   }
 
+  // ---------- SCOUT: fresh pools (FRESH strategy) ----------
+  // One GeckoTerminal call per run (every 2 min), alternating new_pools and 5-min trending pools.
+  async runFreshDiscovery(now = Date.now()) {
+    const fc = CONFIG.strategies.fresh;
+    if (!fc || !fc.enabled || this.running.fresh) return;
+    this.running.fresh = true;
+    const s = this.state;
+    try {
+      if (isBackingOff('api.geckoterminal.com')) return;
+      const url = fc.freshUrls[(this.freshTurn || 0) % fc.freshUrls.length];
+      this.freshTurn = (this.freshTurn || 0) + 1;
+      const res = await fetchJson(url);
+      if (!res.ok || !res.data || !Array.isArray(res.data.data)) { this.agentError('SCOUT', `fresh pools: ${res.error || 'bad payload'}`); return; }
+      const skipMints = new Set(CONFIG.discovery.skipMints);
+      const skipRe = new RegExp(CONFIG.discovery.skipSymbolPattern, 'i');
+      let added = 0;
+      for (const pool of res.data.data) {
+        const f = S.freshFromGtPool(pool, now, fc);
+        if (!f || skipMints.has(f.mint) || skipRe.test(f.symbol) || f.quote !== SOL_MINT) continue;
+        if (s.watchlist[f.mint]) continue; // established coin, not a fresh pool
+        if (!s.freshWatch[f.mint]) { s.freshWatch[f.mint] = Object.assign(f, { firstSeen: now }); added++; }
+      }
+      this.expireFresh(now);
+      if (added) this.say('SCOUT', `Fresh pools: ${added} new pool(s) added from GeckoTerminal ${url.includes('new_pools') ? 'new pools' : '5-min trending (page ' + (/page=(\d+)/.exec(url) || [])[1] + ')'}. Fresh watch list: ${Object.keys(s.freshWatch).length}.`, { added, freshWatch: Object.keys(s.freshWatch).length }, 'report');
+    } catch (e) {
+      this.agentError('SCOUT', `fresh pools: ${e.message}`);
+    } finally {
+      this.running.fresh = false;
+    }
+  }
+
+  expireFresh(now = Date.now()) {
+    const s = this.state; const fc = CONFIG.strategies.fresh;
+    const held = new Set(s.openTrades.map((t) => t.mint));
+    for (const [mint, f] of Object.entries(s.freshWatch)) {
+      if (held.has(mint)) continue;
+      if (now - f.poolCreatedAt > (fc.maxPoolAgeMin + 5) * MIN) {
+        delete s.freshWatch[mint];
+        if (!s.watchlist[mint]) { delete s.market[mint]; delete s.history[mint]; }
+      }
+    }
+    const list = Object.values(s.freshWatch).sort((a, b) => b.poolCreatedAt - a.poolCreatedAt || a.mint.localeCompare(b.mint));
+    for (const f of list.slice(fc.maxFreshWatch)) {
+      if (held.has(f.mint)) continue;
+      delete s.freshWatch[f.mint];
+      if (!s.watchlist[f.mint]) { delete s.market[f.mint]; delete s.history[f.mint]; }
+    }
+  }
+
+  // ---------- RANGE: 24h high / low from GeckoTerminal hourly candles (max 1 call per market tick) ----------
+  async fetchRanges(now = Date.now()) {
+    const rc = CONFIG.strategies.range; const s = this.state;
+    if (!rc || !rc.enabled) return 0;
+    if (isBackingOff('api.geckoterminal.com')) return 0;
+    const need = [];
+    for (const [mint, m] of Object.entries(s.market)) {
+      if (!s.watchlist[mint] || !m || m.stale || !m.pairAddress) continue;
+      if (!(m.liquidityUsd >= rc.minLiquidityUsd)) continue;
+      const r = s.ranges[mint];
+      if (r && now - (r.triedAt || r.at) < rc.rangeRefreshMin * MIN) continue;
+      need.push({ mint, at: r ? (r.triedAt || r.at) : 0 });
+    }
+    need.sort((a, b) => a.at - b.at || a.mint.localeCompare(b.mint));
+    let done = 0;
+    for (const { mint } of need.slice(0, rc.rangeFetchPerTick)) {
+      const m = s.market[mint];
+      const prev = s.ranges[mint] || {};
+      s.ranges[mint] = Object.assign(prev, { triedAt: now });
+      const res = await fetchJson(rc.rangeUrl.replace('{pool}', m.pairAddress).replace('{mint}', mint));
+      const list = res.ok && res.data && res.data.data && res.data.data.attributes && res.data.data.attributes.ohlcv_list;
+      const r = S.rangeFromCandles(list);
+      if (r) { Object.assign(s.ranges[mint], r, { at: now, candles: list.length, pool: m.pairAddress }); done++; }
+    }
+    for (const mint of Object.keys(s.ranges)) if (!s.watchlist[mint]) delete s.ranges[mint];
+    return done;
+  }
+
+  // 24h range for the RANGE check: GT candles + own samples (last 3 h) + current price
+  rangeFor(mint, now = Date.now()) {
+    const r = this.state.ranges[mint];
+    if (!r || !Number.isFinite(r.high) || !Number.isFinite(r.low)) return null;
+    if (now - r.at > 3 * CONFIG.strategies.range.rangeRefreshMin * MIN) return null; // too old
+    const own = (this.state.history[mint] || []).map((x) => x[1]);
+    return { high: Math.max(r.high, ...own), low: Math.min(r.low, ...own), at: r.at };
+  }
+
   // ---------- MARKET ----------
   async runMarket() {
     if (this.running.market) return;
@@ -168,7 +295,9 @@ class Desk {
     this.agent('MARKET', { status: 'working', lastRunAt: new Date().toISOString() });
     try {
       this.rollDay();
+      this.expireFresh();
       const mints = Object.keys(s.watchlist);
+      for (const mint of Object.keys(s.freshWatch)) if (!mints.includes(mint)) mints.push(mint);
       for (const t of s.openTrades) if (!mints.includes(t.mint)) mints.push(t.mint);
       let updated = 0; let noSolPair = 0; let failedCalls = 0; let calls = 0;
       for (let i = 0; i < mints.length; i += cfg.batchSize) {
@@ -220,6 +349,7 @@ class Desk {
         { coins: mints.length, updated, calls, failedCalls, noSolPair }, 'report', 'CHIEF');
       this.save();
       await this.backfillHistory();
+      this.rangesFetched = await this.fetchRanges();
       await this.scanForEntries();
     } catch (e) {
       this.agentError('MARKET', e.message);
@@ -242,9 +372,14 @@ class Desk {
     const need = [];
     for (const [mint, m] of Object.entries(s.market)) {
       if (!m || m.stale || !m.pairAddress) continue;
+      if (!s.watchlist[mint]) continue;
+      const fl = CONFIG.strategies.flush;
+      const flushLike = fl && fl.enabled && m.liquidityUsd >= fl.minLiquidityUsd && Number.isFinite(m.h1) && m.h1 <= -fl.minDropPct * 0.66
+        && R.coverageMin(s.history[mint], now, (fl.dropWindowMin + 5) * MIN) < fl.dropWindowMin - 5;
       const u = R.checkUniverse(m, CONFIG.entry, now);
-      if (!u.pass || !(m.h24 >= CONFIG.entry.minH24Pct) || !(m.h6 >= CONFIG.entry.minH6Pct)) continue;
-      if (R.coverageMin(s.history[mint], now, (CONFIG.entry.trendLookbackMin + 5) * MIN) >= CONFIG.entry.trendLookbackMin - CONFIG.entry.lookbackToleranceMin) continue;
+      const pullbackLike = CONFIG.strategies.pullback.enabled && u.pass && m.h24 >= CONFIG.entry.minH24Pct && m.h6 >= CONFIG.entry.minH6Pct
+        && R.coverageMin(s.history[mint], now, (CONFIG.entry.trendLookbackMin + 5) * MIN) < CONFIG.entry.trendLookbackMin - CONFIG.entry.lookbackToleranceMin;
+      if (!flushLike && !pullbackLike) continue;
       const w = s.watchlist[mint];
       if (w && w.backfillTriedAt && now - w.backfillTriedAt < (bf.retryAfterMs || 90 * MIN)) continue;
       need.push(mint);
@@ -275,9 +410,14 @@ class Desk {
     }
   }
 
-  // ---------- TREND + BOUNCE scan, then CHIEF considers each candidate ----------
+  // ---------- strategy scans (pullback, flush, range, fresh), then CHIEF considers each candidate ----------
   async scanForEntries() {
     const s = this.state; const now = Date.now();
+    const on = (k) => CONFIG.strategies[k] && CONFIG.strategies[k].enabled;
+    const byStrat = { pullback: [], flush: [], range: [], fresh: [] };
+    const univ = { pullback: 0, flush: 0, range: 0, fresh: 0 };
+
+    // PULLBACK (rules in CONFIG.entry): universe -> trend -> pullback -> bounce
     this.agent('TREND', { status: 'working', lastRunAt: new Date().toISOString() });
     const universe = []; const trending = []; const trendVetoReasons = {};
     for (const [mint, m] of Object.entries(s.market)) {
@@ -289,46 +429,108 @@ class Desk {
       if (!t.pass) { const k = t.reason.startsWith('no price sample') ? 'no-3h-history' : t.reason.split(' ')[0]; trendVetoReasons[k] = (trendVetoReasons[k] || 0) + 1; continue; }
       trending.push({ mint, universe: u, trend: t });
     }
+    univ.pullback = universe.length;
     this.agent('TREND', { status: 'idle', runs: s.agents.TREND.runs + 1 });
     const names = trending.slice(0, 6).map((x) => s.market[x.mint].symbol).join(', ');
-    this.say('TREND', `${universe.length} coins in the universe, ${trending.length} in a strong uptrend${names ? ' (' + names + (trending.length > 6 ? ', …' : '') + ')' : ''}.`,
+    this.say('TREND', `${universe.length} coins in the pullback universe, ${trending.length} in a strong uptrend${names ? ' (' + names + (trending.length > 6 ? ', …' : '') + ')' : ''}.`,
       { universe: universe.length, uptrend: trending.length, rejectedBy: trendVetoReasons }, 'report', 'CHIEF');
 
     this.agent('BOUNCE', { status: 'working', lastRunAt: new Date().toISOString() });
-    const candidates = []; let inPullback = 0; let momentumN = 0; const bounceVeto = {};
+    let inPullback = 0; let momentumN = 0; const bounceVeto = {};
     for (const c of trending) {
       const m = s.market[c.mint];
       const pb = R.checkPullback(m, s.history[c.mint], CONFIG.entry, now);
       const bo = pb.pass ? R.checkBounce(m, s.history[c.mint], CONFIG.entry, now) : { pass: false, reason: pb.reason, numbers: pb.numbers };
       if (pb.pass) inPullback++;
       if (pb.pass && bo.pass) {
-        candidates.push(Object.assign(c, { strategy: 'pullback', pullback: pb, bounce: bo, momentum: null }));
+        if (on('pullback')) byStrat.pullback.push(Object.assign(c, { strategy: 'pullback', pullback: pb, bounce: bo, momentum: null }));
         continue;
       }
-      const mo = R.checkMomentum(m, s.history[c.mint], CONFIG.entry, now);
+      const mo = R.checkMomentum(m, s.history[c.mint], CONFIG.entry, now); // retired: CONFIG.entry.momentum.enabled = false
       if (mo.pass) {
         momentumN++;
-        candidates.push(Object.assign(c, { strategy: 'momentum', pullback: pb, bounce: { pass: true, reason: mo.reason, numbers: mo.numbers }, momentum: mo }));
+        byStrat.pullback.push(Object.assign(c, { strategy: 'momentum', pullback: pb, bounce: { pass: true, reason: mo.reason, numbers: mo.numbers }, momentum: mo }));
         continue;
       }
       const k = !pb.pass ? pb.reason.split(' ')[0] : ('no-bounce:' + bo.reason.split(' ')[0]);
       bounceVeto[k] = (bounceVeto[k] || 0) + 1;
     }
+
+    // FLUSH, RANGE (established coins on the watch list) and FRESH (fresh watch list)
+    const stageCount = { flush: {}, range: {}, fresh: {} };
+    const note = (k, res) => { stageCount[k][res.stage] = (stageCount[k][res.stage] || 0) + 1; };
+    const mk = (k, mint, res) => {
+      const shell = { pass: true, reason: res.reason, numbers: res.numbers };
+      return { mint, strategy: k, signal: res, universe: shell, trend: shell, pullback: shell, bounce: shell, momentum: null };
+    };
+    for (const [mint, m] of Object.entries(s.market)) {
+      if (!m || m.stale) continue;
+      if (s.watchlist[mint]) {
+        if (on('flush')) {
+          const r = S.checkFlush(m, s.history[mint], CONFIG.strategies.flush, now); note('flush', r);
+          if (r.stage !== 'universe') univ.flush++;
+          if (r.pass) byStrat.flush.push(mk('flush', mint, r));
+        }
+        if (on('range')) {
+          const r = S.checkRange(m, s.history[mint], this.rangeFor(mint, now), CONFIG.strategies.range, now); note('range', r);
+          if (r.stage !== 'universe') univ.range++;
+          if (r.pass) byStrat.range.push(mk('range', mint, r));
+        }
+      } else if (s.freshWatch[mint] && on('fresh')) {
+        const r = S.checkFresh(m, CONFIG.strategies.fresh, now); note('fresh', r);
+        if (r.stage !== 'universe') univ.fresh++;
+        if (r.pass) byStrat.fresh.push(mk('fresh', mint, r));
+      }
+    }
+    const sig = {};
+    for (const k of Object.keys(byStrat)) sig[k] = byStrat[k].filter((c) => c.strategy === k).length;
     this.agent('BOUNCE', { status: 'idle', runs: s.agents.BOUNCE.runs + 1 });
-    this.say('BOUNCE', `${inPullback} uptrending coin(s) in a pullback, ${candidates.length - momentumN} bouncing, ${momentumN} momentum continuation.`, { inPullback, bouncing: candidates.length - momentumN, momentum: momentumN, rejectedBy: bounceVeto }, 'report', 'CHIEF');
+    this.say('BOUNCE', `Signals this scan: pullback ${sig.pullback} (${inPullback} in a pullback), flush ${sig.flush}, range ${sig.range}, fresh ${sig.fresh}.`,
+      { signals: sig, inPullback, momentum: momentumN, rejectedBy: bounceVeto, stages: stageCount }, 'report', 'CHIEF');
+    this.recordSignals(byStrat, now);
+
+    // fair order: strategies take turns (rotating start each scan); deepest liquidity first inside a strategy
+    s.scanCount = (s.scanCount || 0) + 1;
+    const order = Object.keys(byStrat);
+    const rot = s.scanCount % order.length;
+    const turn = order.slice(rot).concat(order.slice(0, rot));
+    for (const k of turn) byStrat[k].sort((a, b) => (s.market[b.mint].liquidityUsd || 0) - (s.market[a.mint].liquidityUsd || 0) || a.mint.localeCompare(b.mint));
+    const candidates = [];
+    for (let i = 0; turn.some((k) => byStrat[k][i]); i++) for (const k of turn) if (byStrat[k][i]) candidates.push(byStrat[k][i]);
     this.save();
 
-    // deterministic order: deepest liquidity first
-    candidates.sort((a, b) => (s.market[b.mint].liquidityUsd || 0) - (s.market[a.mint].liquidityUsd || 0));
     const pass = { RISK: 0, SAFETY: 0, COST: 0, CHIEF: 0 }; const before = s.closedTrades.length + s.openTrades.length;
     this.scanPass = pass;
-    for (const c of candidates) {
+    const maxC = CONFIG.schedule.maxCandidatesPerScan || 8;
+    for (const c of candidates.slice(0, maxC)) {
       await this.chiefConsider(c);
     }
     this.scanPass = null;
+    const td = S.testDay(s.test, now);
+    s.lastScan = { at: new Date(now).toISOString(), signals: sig, universe: univ, stages: stageCount, considered: Math.min(candidates.length, maxC),
+      passing: Object.fromEntries(Object.entries(byStrat).map(([k, list]) => [k, list.filter((c) => c.strategy === k).map((c) => (s.market[c.mint] && s.market[c.mint].symbol) || c.mint.slice(0, 6))])) };
     // ONE log line per scan
     const watched = Object.keys(s.watchlist).length;
-    console.log(`[scan] ${new Date().toISOString()} watched=${watched} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${candidates.length - momentumN} MOMENTUM_pass=${momentumN} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL`);
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
+  }
+
+  // Signals = entry-rule passes before RISK / SAFETY / COST / CHIEF. scanPasses counts every scan a coin passes;
+  // episodes counts a coin once each time it starts passing (it did not pass in the previous scan).
+  recordSignals(byStrat, now) {
+    const s = this.state;
+    const hour = new Date(now).toISOString().slice(0, 13);
+    let bucket = s.signalsHourly[s.signalsHourly.length - 1];
+    if (!bucket || bucket.hour !== hour) { bucket = { hour }; s.signalsHourly.push(bucket); if (s.signalsHourly.length > 24 * 8) s.signalsHourly.splice(0, s.signalsHourly.length - 24 * 8); }
+    for (const k of Object.keys(byStrat)) {
+      const rec = s.signals[k] || (s.signals[k] = { scanPasses: 0, episodes: 0, passingNow: [], lastSignalAt: null });
+      const mints = byStrat[k].filter((c) => c.strategy === k).map((c) => c.mint);
+      const prev = new Set(rec.passingNow || []);
+      const fresh = mints.filter((m) => !prev.has(m)).length;
+      rec.scanPasses += mints.length; rec.episodes += fresh; rec.passingNow = mints;
+      if (mints.length) rec.lastSignalAt = new Date(now).toISOString();
+      const b = bucket[k] || (bucket[k] = { passes: 0, episodes: 0 });
+      b.passes += mints.length; b.episodes += fresh;
+    }
   }
 
   async chiefConsider(c) {
@@ -346,17 +548,27 @@ class Desk {
     };
     try {
       this.agent('CHIEF', { status: 'working', lastRunAt: new Date().toISOString() });
-      this.say('CHIEF', `Candidate ${sym} (${c.mint.slice(0, 6)}…) passed trend + ${(c.strategy || 'pullback')} scans. Collecting reports.`, { mint: c.mint, price: m.priceNative, liquidityUsd: m.liquidityUsd }, 'info');
-      let ok = add('TREND', { pass: true, reason: `${c.universe.reason}; ${c.trend.reason}`, numbers: Object.assign({}, c.universe.numbers, c.trend.numbers) });
-      ok = ok && add('BOUNCE', { pass: true, reason: `${c.pullback.reason}; ${c.bounce.reason}`, numbers: Object.assign({}, c.pullback.numbers, c.bounce.numbers) });
+      const strat = c.strategy || 'pullback';
+      const sc = this.stratCfg(strat);
+      const size = sc.sizeSol || CONFIG.paper.tradeSizeSol;
+      this.say('CHIEF', `Candidate ${sym} (${c.mint.slice(0, 6)}…) passed the ${strat} entry rules. Collecting reports.`, { mint: c.mint, strategy: strat, price: m.priceNative, liquidityUsd: m.liquidityUsd }, 'info');
+      let ok;
+      if (c.signal) {
+        ok = add('TREND', { pass: true, reason: `[${strat}] entry rules passed`, numbers: { strategy: strat, liquidityUsd: m.liquidityUsd } });
+        ok = ok && add('BOUNCE', { pass: true, reason: `[${strat}] ${c.signal.reason}`, numbers: c.signal.numbers });
+      } else {
+        ok = add('TREND', { pass: true, reason: `${c.universe.reason}; ${c.trend.reason}`, numbers: Object.assign({}, c.universe.numbers, c.trend.numbers) });
+        ok = ok && add('BOUNCE', { pass: true, reason: `${c.pullback.reason}; ${c.bounce.reason}`, numbers: Object.assign({}, c.pullback.numbers, c.bounce.numbers) });
+      }
 
       // RISK
       this.agent('RISK', { status: 'working', lastRunAt: new Date().toISOString() });
       const now = Date.now();
       const hyg = R.checkHygiene(c.mint, s.coinMemory, s.openTrades, CONFIG.entry, now);
-      const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, now);
+      const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, size, now);
+      const cool = S.checkStrategyCooldown(this.stratRisk(strat, now), now);
       this.agent('RISK', { status: 'idle', runs: s.agents.RISK.runs + 1 });
-      ok = ok && add('RISK', hyg.pass && lim.pass ? { pass: true, reason: 'hygiene ok, account limits ok', numbers: lim.numbers } : (hyg.pass ? lim : hyg));
+      ok = ok && add('RISK', hyg.pass && lim.pass && cool.pass ? { pass: true, reason: `hygiene ok, shared account limits ok, ${strat} not paused`, numbers: lim.numbers } : (!hyg.pass ? hyg : (!lim.pass ? lim : cool)));
 
       // SAFETY
       let safety = null;
@@ -400,7 +612,7 @@ class Desk {
       let cost = null; let buyQuote = null; let sellOutLamports = null;
       if (ok) {
         this.agent('COST', { status: 'working', lastRunAt: new Date().toISOString() });
-        const lamports = Math.round(CONFIG.paper.tradeSizeSol * 1e9);
+        const lamports = Math.round(size * 1e9);
         const q = (inM, outM, amt) => CONFIG.cost.quoteUrl.replace('{in}', inM).replace('{out}', outM).replace('{amount}', amt).replace('{slippage}', CONFIG.cost.slippageBps);
         const b = await fetchJson(q(SOL_MINT, c.mint, lamports));
         if (b.ok && b.data && b.data.outAmount) {
@@ -409,7 +621,7 @@ class Desk {
           if (sq.ok && sq.data && sq.data.outAmount) sellOutLamports = Number(sq.data.outAmount);
           else this.agentError('COST', `Jupiter sell quote: ${sq.error || 'no outAmount'}`);
         } else this.agentError('COST', `Jupiter buy quote: ${b.error || 'no outAmount'}`);
-        cost = R.checkCost(lamports, sellOutLamports, CONFIG.cost, CONFIG.paper.networkFeeSolPerSwap);
+        cost = R.checkCost(lamports, sellOutLamports, Object.assign({}, CONFIG.cost, { maxRoundTripPct: sc.maxRoundTripPct ?? CONFIG.cost.maxRoundTripPct }), CONFIG.paper.networkFeeSolPerSwap);
         this.agent('COST', { status: buyQuote && sellOutLamports ? 'idle' : 'error', runs: s.agents.COST.runs + 1 });
         ok = add('COST', cost, buyQuote ? { tokensOut: buyQuote.outAmount, priceImpactPct: buyQuote.priceImpactPct } : {});
       }
@@ -420,8 +632,9 @@ class Desk {
       if (decision.decision === 'approve' && CONFIG.ai.enabled) {
         const ai = await chiefSecondOpinion({
           symbol: sym, liquidityUsd: m.liquidityUsd, volume24hUsd: m.volume24h, h24: m.h24, h6: m.h6, h1: m.h1, m5: m.m5,
-          pullbackPct: c.pullback.numbers.pullbackPct, aboveLow15mPct: c.bounce.numbers.aboveLow15mPct, buys5m: m.buys5m, sells5m: m.sells5m,
-          top10HolderPct: safety && safety.numbers.top10HolderPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct, ageDays: c.universe.numbers.ageDays
+          strategy: strat, setup: c.signal ? c.signal.reason : undefined,
+          pullbackPct: c.pullback && c.pullback.numbers && c.pullback.numbers.pullbackPct, aboveLow15mPct: c.bounce && c.bounce.numbers && c.bounce.numbers.aboveLow15mPct, buys5m: m.buys5m, sells5m: m.sells5m,
+          top10HolderPct: safety && safety.numbers.top10HolderPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct, ageDays: c.universe && c.universe.numbers && c.universe.numbers.ageDays
         }, CONFIG.ai, s.ai, store.utcDay(Date.now()));
         aiNote = ai.used ? `AI ${ai.block ? 'BLOCK' : 'ALLOW'}: ${ai.reason}` : ai.reason;
         this.say('CHIEF', `AI second opinion on ${sym}: ${aiNote}`, { aiCallsToday: s.ai.calls, cap: CONFIG.ai.dailyCallCap }, ai.block ? 'veto' : 'info');
@@ -429,25 +642,25 @@ class Desk {
       }
       // final risk re-check right before booking (sells may have run in between; buys are serialised)
       if (decision.decision === 'approve') {
-        const lim2 = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, Date.now());
+        const lim2 = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, size, Date.now());
         if (!lim2.pass) decision = { decision: 'veto', reason: `RISK re-check: ${lim2.reason}`, approvedBy: decision.approvedBy, vetoedBy: ['RISK'] };
       }
 
-      const rec = { ts: new Date().toISOString(), mint: c.mint, symbol: sym, decision: decision.decision, reason: decision.reason, reports: reports.map((r) => ({ agent: r.agent, decision: r.decision, reason: r.reason })) };
+      const rec = { ts: new Date().toISOString(), mint: c.mint, symbol: sym, strategy: strat, decision: decision.decision, reason: decision.reason, reports: reports.map((r) => ({ agent: r.agent, decision: r.decision, reason: r.reason })) };
       s.decisions.push(rec); if (s.decisions.length > 100) s.decisions.splice(0, s.decisions.length - 100);
       const chief = s.agents.CHIEF; chief.runs++;
       if (decision.decision === 'approve') {
         chief.approvals++;
         if (this.scanPass) this.scanPass.CHIEF++;
         this.say('CHIEF', `APPROVED paper buy of ${sym}: ${decision.reason}. Waiting ${CONFIG.cost.reQuoteDelayMs / 1000} s, then re-quoting before booking.`, { approvedBy: decision.approvedBy }, 'approve', 'EXECUTOR');
-        const fill = await this.reQuoteBeforeBuy(c.mint, sym, buyQuote);
+        const fill = await this.reQuoteBeforeBuy(c.mint, sym, buyQuote, size);
         if (fill.cancel) {
           rec.decision = 'cancelled'; rec.reason = fill.reason;
           s.vetoCounts.EXECUTOR = (s.vetoCounts.EXECUTOR || 0) + 1;
           s.agents.EXECUTOR.vetoes++;
           this.say('EXECUTOR', `BUY CANCELLED for ${sym}: ${fill.reason}`, fill.numbers, 'veto', 'CHIEF');
         } else {
-          const lim3 = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, Date.now());
+          const lim3 = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, size, Date.now());
           if (!lim3.pass) {
             rec.decision = 'cancelled'; rec.reason = `RISK re-check after re-quote: ${lim3.reason}`;
             s.vetoCounts.RISK = (s.vetoCounts.RISK || 0) + 1;
@@ -475,10 +688,10 @@ class Desk {
   // ---------- EXECUTOR: second buy quote, 5 s after the Chief approves ----------
   // The second quote is what the paper buy uses for entry. If it gives more than 1% fewer tokens
   // than the first quote (the one the Cost Checker used), or cannot be fetched, the buy is cancelled.
-  async reQuoteBeforeBuy(mint, sym, firstQuote) {
+  async reQuoteBeforeBuy(mint, sym, firstQuote, sizeSol = CONFIG.paper.tradeSizeSol) {
     const cc = CONFIG.cost;
     await new Promise((r) => setTimeout(r, cc.reQuoteDelayMs));
-    const lamports = Math.round(CONFIG.paper.tradeSizeSol * 1e9);
+    const lamports = Math.round(sizeSol * 1e9);
     const url = cc.quoteUrl.replace('{in}', SOL_MINT).replace('{out}', mint).replace('{amount}', lamports).replace('{slippage}', cc.slippageBps);
     const res = await fetchJson(url);
     const first = Number(firstQuote.outAmount);
@@ -499,23 +712,33 @@ class Desk {
   // ---------- EXECUTOR: paper buy ----------
   paperBuy(c, m, buyQuote, sellOutLamports, reports, decision, aiNote, safety, cost, reQuote) {
     const s = this.state; const now = Date.now();
-    const size = CONFIG.paper.tradeSizeSol; const fee = CONFIG.paper.networkFeeSolPerSwap;
+    const strat = c.strategy || 'pullback';
+    const size = this.stratCfg(strat).sizeSol || CONFIG.paper.tradeSizeSol; const fee = CONFIG.paper.networkFeeSolPerSwap;
     const initialSellSol = sellOutLamports / 1e9;
+    const sig = (c.signal && c.signal.numbers) || {};
     const pnl = R.afterCostPnl(initialSellSol, size, fee);
     const trade = {
       id: `T${now}-${c.mint.slice(0, 6)}`,
       mint: c.mint, symbol: m.symbol, pairAddress: m.pairAddress,
       openedAt: now, sizeSol: size, buyFeeSol: fee,
       tokensRaw: String(buyQuote.outAmount),
-      strategy: c.strategy || 'pullback',
+      strategy: strat,
+      testId: this.state.test ? this.state.test.id : null,
+      partials: [], realisedSol: 0, tokensLeftRaw: String(buyQuote.outAmount), restCostSol: size,
       entry: {
         priceNative: m.priceNative, liquidityUsd: m.liquidityUsd, volume24h: m.volume24h, h24: m.h24, h6: m.h6, h1: m.h1, m5: m.m5,
-        strategy: c.strategy || 'pullback',
-        vs3hPct: c.trend.numbers.vs3hPct, pullbackPct: (c.pullback && c.pullback.numbers && c.pullback.numbers.pullbackPct) || (c.momentum && c.momentum.numbers && c.momentum.numbers.pullbackPct), high2h: c.pullback && c.pullback.numbers && c.pullback.numbers.high2h,
+        strategy: strat,
+        vs3hPct: c.trend && c.trend.numbers && c.trend.numbers.vs3hPct, pullbackPct: (c.pullback && c.pullback.numbers && c.pullback.numbers.pullbackPct) || (c.momentum && c.momentum.numbers && c.momentum.numbers.pullbackPct), high2h: c.pullback && c.pullback.numbers && c.pullback.numbers.high2h,
         aboveLow15mPct: (c.bounce && c.bounce.numbers && c.bounce.numbers.aboveLow15mPct) || (c.momentum && c.momentum.numbers && c.momentum.numbers.aboveLow15mPct), buys5m: m.buys5m, sells5m: m.sells5m, volume5m: m.volume5m,
         top10HolderPct: safety && safety.numbers.top10HolderPct, top10RawPct: safety && safety.numbers.top10RawPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct,
         firstQuoteTokens: reQuote && reQuote.firstTokens, reQuoteDiffPct: reQuote && reQuote.diffPct,
-        allInCostPct: cost && cost.numbers.allInCostPct, ageDays: c.universe.numbers.ageDays, priceImpactPct: buyQuote.priceImpactPct
+        allInCostPct: cost && cost.numbers.allInCostPct, ageDays: c.universe && c.universe.numbers && c.universe.numbers.ageDays, priceImpactPct: buyQuote.priceImpactPct,
+        maxRoundTripPct: this.stratCfg(strat).maxRoundTripPct,
+        // strategy-specific entry facts (flush / range / fresh)
+        dropPct: sig.dropPct, dropLow: sig.dropLow, dropHigh: sig.dropHigh, volumeMultiple: sig.volumeMultiple, aboveLowPct: sig.aboveLowPct, buySellRatio5m: sig.buySellRatio5m,
+        rangeHigh: sig.rangeHigh, rangeLow: sig.rangeLow, rangeMid: sig.rangeMid, rangePosPct: sig.rangePosPct, rangeWidthPct: sig.rangeWidthPct,
+        poolAgeMin: sig.poolAgeMin, txnsSinceCreation: sig.txnsSinceCreation, buySellRatio: sig.buySellRatio,
+        signal: c.signal ? c.signal.reason : null
       },
       approvedBy: decision.approvedBy.concat(['CHIEF']),
       vetoedBy: [],
@@ -527,7 +750,7 @@ class Desk {
     s.openTrades.push(trade);
     s.coinMemory[c.mint] = Object.assign(s.coinMemory[c.mint] || {}, { lastTradeAt: now });
     this.agent('EXECUTOR', { lastRunAt: new Date().toISOString() });
-    this.say('EXECUTOR', `PAPER BUY ${m.symbol} [${trade.strategy}]: 0.1 SOL -> ${trade.tokensRaw} raw tokens (second Jupiter quote), fee ${fee} SOL. Immediate after-cost P&L ${R.r2(pnl.pnlPct)}%.`,
+    this.say('EXECUTOR', `PAPER BUY ${m.symbol} [${trade.strategy}]: ${size} SOL -> ${trade.tokensRaw} raw tokens (second Jupiter quote), fee ${fee} SOL. Immediate after-cost P&L ${R.r2(pnl.pnlPct)}%.`,
       { tokensRaw: trade.tokensRaw, roundTripCostPct: trade.entry.roundTripCostPct, open: s.openTrades.length }, 'executed');
     this.save();
   }
@@ -543,22 +766,25 @@ class Desk {
       this.agent('EXECUTOR', { status: 'working', lastRunAt: new Date().toISOString() });
       const fee = CONFIG.paper.networkFeeSolPerSwap;
       for (const t of s.openTrades.slice()) {
-        const url = CONFIG.cost.quoteUrl.replace('{in}', t.mint).replace('{out}', SOL_MINT).replace('{amount}', t.tokensRaw).replace('{slippage}', CONFIG.cost.slippageBps);
-        const res = await fetchJson(url);
+        const left = t.tokensLeftRaw || t.tokensRaw; // FRESH trades hold only the rest after a partial sell
+        const res = await fetchJson(this.sellQuoteUrl(t.mint, left));
         const now = Date.now();
-        let pnlPct = null;
+        let pnlPct = null; let legPct = null;
         if (res.ok && res.data && res.data.outAmount) {
           const sol = Number(res.data.outAmount) / 1e9;
-          const p = R.afterCostPnl(sol, t.sizeSol, fee);
+          const p = S.tradePnl(t, sol, fee);
           t.lastQuoteSol = sol; t.lastQuoteAt = now; t.pnlSol = p.pnlSol; t.pnlPct = p.pnlPct; t.quoteFailures = 0;
           pnlPct = p.pnlPct;
+          if ((t.partials || []).length) legPct = S.restLegPct(t, sol);
         } else {
           t.quoteFailures = (t.quoteFailures || 0) + 1;
           this.say('EXECUTOR', `Sell quote for ${t.symbol} failed (${t.quoteFailures}/${CONFIG.exits.maxQuoteFailures}): ${res.error || 'no outAmount'}`, null, 'error');
         }
-        const ex = R.decideExit(t, pnlPct, CONFIG.exits, now);
+        const ex = this.decideExitFor(t, pnlPct, legPct, now);
         if (pnlPct !== null) t.peakPnlPct = Math.max(t.peakPnlPct ?? pnlPct, pnlPct);
-        if (ex.exit) this.paperSell(t, ex, now);
+        if (legPct !== null) t.legPeakPct = Math.max(t.legPeakPct ?? legPct, legPct);
+        if (ex.partial) await this.partialSell(t, ex, now);
+        else if (ex.exit) this.paperSell(t, ex, now);
       }
       s.lastMarkAt = new Date().toISOString();
       this.agent('EXECUTOR', { status: 'idle', runs: s.agents.EXECUTOR.runs + 1 });
@@ -571,11 +797,52 @@ class Desk {
     }
   }
 
+  sellQuoteUrl(mint, amountRaw) {
+    return CONFIG.cost.quoteUrl.replace('{in}', mint).replace('{out}', SOL_MINT).replace('{amount}', amountRaw).replace('{slippage}', CONFIG.cost.slippageBps);
+  }
+
+  // Each strategy's own exits. Legacy / pullback / momentum trades keep CONFIG.exits.
+  decideExitFor(t, pnlPct, legPct, now) {
+    const strat = S.strategyOf(t); const mqf = CONFIG.exits.maxQuoteFailures;
+    if (!t.legacy && strat === 'flush') return S.decideExitFlush(t, pnlPct, CONFIG.strategies.flush, now, mqf);
+    if (!t.legacy && strat === 'range') {
+      const m = this.state.market[t.mint];
+      return S.decideExitRange(t, pnlPct, CONFIG.strategies.range, now, mqf, m && !m.stale ? m.priceNative : null);
+    }
+    if (!t.legacy && strat === 'fresh') return S.decideExitFresh(t, pnlPct, legPct, CONFIG.strategies.fresh, now, mqf);
+    return R.decideExit(t, pnlPct, CONFIG.exits, now);
+  }
+
+  // FRESH: sell half at +15% (own Jupiter sell quote for that half, one network fee), keep the rest.
+  async partialSell(t, ex, now) {
+    const fc = CONFIG.strategies.fresh; const fee = CONFIG.paper.networkFeeSolPerSwap;
+    const left = t.tokensLeftRaw || t.tokensRaw;
+    const { part, rest } = S.splitRaw(left, fc.partialFraction);
+    const res = await fetchJson(this.sellQuoteUrl(t.mint, part));
+    if (!res.ok || !res.data || !res.data.outAmount) {
+      this.say('EXECUTOR', `Partial sell quote for ${t.symbol} failed (${res.error || 'no outAmount'}) – will try again on the next mark.`, null, 'error');
+      return;
+    }
+    const sol = Number(res.data.outAmount) / 1e9;
+    t.partials = (t.partials || []).concat([{ at: now, tokensRaw: part, sol, feeSol: fee, note: ex.note }]);
+    t.realisedSol = (t.realisedSol || 0) + sol;
+    t.tokensLeftRaw = rest;
+    t.restCostSol = (t.restCostSol || t.sizeSol) * (1 - fc.partialFraction);
+    const restSol = Math.max(0, (t.lastQuoteSol || 0) - sol);
+    t.lastQuoteSol = restSol;
+    const p = S.tradePnl(t, restSol, fee);
+    t.pnlSol = p.pnlSol; t.pnlPct = p.pnlPct;
+    t.legPeakPct = S.restLegPct(t, restSol);
+    this.say('EXECUTOR', `PAPER PARTIAL SELL ${t.symbol} [fresh]: ${ex.note}. Sold ${part} raw tokens for ${R.r4(sol)} SOL (fee ${fee}); trailing the rest ${fc.trailPoints} points below its peak.`,
+      { sol: R.r4(sol), tokensRaw: part, restTokensRaw: rest, pnlPct: R.r2(p.pnlPct) }, 'executed');
+    this.save();
+  }
+
   paperSell(t, ex, now) {
     const s = this.state; const fee = CONFIG.paper.networkFeeSolPerSwap;
-    const exitSol = t.lastQuoteSol; // fresh quote, or last good quote for QUOTE_FAILED
-    const p = R.afterCostPnl(exitSol, t.sizeSol, fee);
-    const closed = Object.assign({}, t, { closedAt: now, exitSol, feesSol: 2 * fee, pnlSol: p.pnlSol, pnlPct: p.pnlPct, exitReason: ex.reason, exitNote: ex.note });
+    const p = S.tradePnl(t, t.lastQuoteSol, fee); // fresh quote (or last good quote for QUOTE_FAILED) + any partial sells
+    const exitSol = p.backSol; // all SOL back from the sell quote(s)
+    const closed = Object.assign({}, t, { closedAt: now, exitSol, feesSol: p.feesSol, pnlSol: p.pnlSol, pnlPct: p.pnlPct, exitReason: ex.reason, exitNote: ex.note });
     s.openTrades = s.openTrades.filter((x) => x.id !== t.id);
     s.closedTrades.push(closed);
     s.balanceSol += p.pnlSol;
@@ -584,13 +851,18 @@ class Desk {
     const mem = s.coinMemory[t.mint] || (s.coinMemory[t.mint] = {});
     mem.lastTradeAt = now;
     if (ex.reason === 'STOP_LOSS') mem.stopLossAt = now;
-    if (p.pnlSol < 0) s.risk.consecutiveLosses++; else s.risk.consecutiveLosses = 0;
-    this.say('EXECUTOR', `PAPER SELL ${t.symbol} [${ex.reason}] ${ex.note}. Exit ${R.r4(exitSol)} SOL, P&L ${R.r4(p.pnlSol)} SOL (${R.r2(p.pnlPct)}%) after fees. Balance ${R.r4(s.balanceSol)} SOL.`,
+    const strat = S.strategyOf(t);
+    let paused = false;
+    if (!t.legacy) {
+      const sr = this.stratRisk(strat, now);
+      sr.dayPnlSol += p.pnlSol;
+      paused = S.bookStrategyLoss(sr, p.pnlSol, this.stratCfg(strat), now);
+    }
+    this.say('EXECUTOR', `PAPER SELL ${t.symbol} [${strat}] [${ex.reason}] ${ex.note}. Exit ${R.r4(exitSol)} SOL, P&L ${R.r4(p.pnlSol)} SOL (${R.r2(p.pnlPct)}%) after fees. Balance ${R.r4(s.balanceSol)} SOL.`,
       { exitSol: R.r4(exitSol), pnlSol: R.r4(p.pnlSol), pnlPct: R.r2(p.pnlPct), heldMin: R.r2((now - t.openedAt) / MIN) }, 'executed');
-    if (s.risk.consecutiveLosses >= CONFIG.risk.maxConsecutiveLosses) {
-      s.risk.cooldownUntil = now + CONFIG.risk.lossStreakPauseHours * 60 * MIN;
-      this.say('RISK', `${s.risk.consecutiveLosses} losing trades in a row: no new buys until ${new Date(s.risk.cooldownUntil).toISOString()}.`, { consecutiveLosses: s.risk.consecutiveLosses }, 'veto');
-      s.risk.consecutiveLosses = 0;
+    if (paused) {
+      const sr = this.stratRisk(strat, now); const sc = this.stratCfg(strat);
+      this.say('RISK', `${strat}: ${sc.maxConsecutiveLosses} losing trades in a row – no new ${strat} buys until ${new Date(sr.cooldownUntil).toISOString()}. The other strategies keep trading.`, { strategy: strat, cooldownUntil: sr.cooldownUntil }, 'veto');
     }
     if (s.risk.dayPnlSol <= CONFIG.risk.dailyLossLimitSol) this.say('RISK', `Daily loss limit reached (${R.r4(s.risk.dayPnlSol)} SOL). No more buys today (UTC).`, null, 'veto');
     if (s.balanceSol < CONFIG.risk.reviewBalanceSol) this.say('RISK', `REVIEW NEEDED: paper balance ${R.r4(s.balanceSol)} SOL is below ${CONFIG.risk.reviewBalanceSol} SOL. Buying stopped.`, null, 'veto');
@@ -609,7 +881,7 @@ class Desk {
     return review;
   }
 
-  // ---------- TUNER (hourly) ----------
+  // ---------- TUNER (hourly, one decision per strategy) ----------
   runTuner(now = Date.now()) {
     if (this.running.tuner) return;
     this.running.tuner = true;
@@ -617,33 +889,43 @@ class Desk {
     try {
       if (!CONFIG.tuner.enabled) { this.agent('TUNER', { status: 'idle' }); return; }
       this.agent('TUNER', { status: 'working', lastRunAt: new Date().toISOString() });
-      const decision = tuner.decideTuner(s, now, CONFIG.tuner);
+      const guard = () => JSON.stringify([CONFIG.cost.maxRoundTripPct, CONFIG.risk, CONFIG.paper, CONFIG.safety.maxTop10HolderPct, CONFIG.mode,
+        Object.entries(CONFIG.strategies).map(([k, v]) => [k, v.sizeSol, v.maxRoundTripPct, v.maxConsecutiveLosses, v.lossStreakPauseHours])]);
+      const before = guard();
+      const since = s.test ? s.test.startedAt : 0;
+      const actions = [];
+      for (const k of (s.test && s.test.strategies) || CONFIG.test.strategies) {
+        if (!CONFIG.strategies[k] || !CONFIG.strategies[k].enabled) continue;
+        const isPb = k === 'pullback';
+        const knobs = isPb ? CONFIG.tuner.knobs : (CONFIG.tuner.strategyKnobs || {})[k];
+        const target = isPb ? CONFIG.entry : CONFIG.strategies[k];
+        if (!knobs || !knobs.length) continue;
+        const mine = (t) => S.strategyOf(t) === k && !t.legacy && (!s.test || t.openedAt >= s.test.startedAt);
+        const view = { openTrades: s.openTrades.filter(mine), closedTrades: s.closedTrades.filter(mine) };
+        const decision = tuner.decideTuner(view, now, CONFIG.tuner, since);
+        const rec = isPb ? s.tuner : (s.tuner.byStrategy[k] || (s.tuner.byStrategy[k] = { overrides: {}, lastRunAt: null, lastAction: null }));
+        if (!isPb) { rec.lastRunAt = new Date(now).toISOString(); rec.lastAction = decision.action; }
+        actions.push(`${k}:${decision.action}`);
+        if (decision.action === 'hold') {
+          this.say('TUNER', `[${k}] No change: ${decision.reason}.`, { strategy: k, hoursSinceBuy: decision.hoursSinceBuy === Infinity ? null : R.r2(decision.hoursSinceBuy), avgPct: decision.avgPct }, 'info');
+          continue;
+        }
+        const { changes, overrides } = tuner.takeStep(target, knobs, decision.action);
+        tuner.applyOverrides(target, overrides, knobs);
+        rec.overrides = isPb ? Object.assign({}, s.tuner.overrides, overrides) : overrides;
+        if (!changes.length) {
+          this.say('TUNER', `[${k}] Wanted to ${decision.action} (${decision.reason}) but every knob is already at its ${decision.action === 'loosen' ? 'floor' : 'ceiling'}.`, { strategy: k, action: decision.action }, 'info');
+        } else {
+          const line = changes.map((c) => `${c.path} ${c.from} → ${c.to}`).join(', ');
+          this.say('TUNER', `[${k}] ${decision.action === 'loosen' ? 'Loosened' : 'Tightened'} one step: ${line}. Reason: ${decision.reason}.`, { strategy: k, action: decision.action, changes }, 'suggest');
+          s.tuner.history.push({ at: new Date(now).toISOString(), strategy: k, action: decision.action, reason: decision.reason, changes });
+          if (s.tuner.history.length > 100) s.tuner.history.splice(0, s.tuner.history.length - 100);
+        }
+      }
+      if (guard() !== before) throw new Error('TUNER tried to change a forbidden field — aborted');
       s.tuner.lastRunAt = new Date(now).toISOString();
-      s.tuner.lastAction = decision.action;
-      if (decision.action === 'hold') {
-        this.agent('TUNER', { status: 'idle', runs: s.agents.TUNER.runs + 1 });
-        this.say('TUNER', `No change: ${decision.reason}.`, { hoursSinceBuy: decision.hoursSinceBuy === Infinity ? null : R.r2(decision.hoursSinceBuy), avgPct: decision.avgPct }, 'info');
-        this.save();
-        return;
-      }
-      const beforeCost = CONFIG.cost.maxRoundTripPct;
-      const beforeRisk = CONFIG.risk.maxOpenTrades;
-      const beforeSize = CONFIG.paper.tradeSizeSol;
-      const { changes, overrides } = tuner.takeStep(CONFIG.entry, CONFIG.tuner.knobs, decision.action);
-      tuner.applyOverrides(CONFIG.entry, overrides, CONFIG.tuner.knobs);
-      s.tuner.overrides = overrides;
-      if (CONFIG.cost.maxRoundTripPct !== beforeCost || CONFIG.risk.maxOpenTrades !== beforeRisk || CONFIG.paper.tradeSizeSol !== beforeSize) {
-        throw new Error('TUNER tried to change a forbidden field — aborted');
-      }
+      s.tuner.lastAction = actions.join(' ') || 'hold';
       this.agent('TUNER', { status: 'idle', runs: s.agents.TUNER.runs + 1 });
-      if (!changes.length) {
-        this.say('TUNER', `Wanted to ${decision.action} (${decision.reason}) but every knob is already at its ${decision.action === 'loosen' ? 'floor' : 'ceiling'}.`, { action: decision.action }, 'info');
-      } else {
-        const line = changes.map((c) => `${c.path} ${c.from} → ${c.to}`).join(', ');
-        this.say('TUNER', `${decision.action === 'loosen' ? 'Loosened' : 'Tightened'} one step: ${line}. Reason: ${decision.reason}.`, { action: decision.action, changes }, 'suggest');
-        s.tuner.history.push({ at: new Date(now).toISOString(), action: decision.action, reason: decision.reason, changes });
-        if (s.tuner.history.length > 100) s.tuner.history.splice(0, s.tuner.history.length - 100);
-      }
       this.save();
     } catch (e) {
       this.agentError('TUNER', e.message);
@@ -653,13 +935,49 @@ class Desk {
     }
   }
 
+  testStatus(now = Date.now()) {
+    const s = this.state; const td = S.testDay(s.test, now);
+    if (!s.test) return null;
+    return Object.assign({ id: s.test.id, startedAt: new Date(s.test.startedAt).toISOString(), strategies: s.test.strategies,
+      legacyTrades: s.closedTrades.filter((t) => t.legacy).length + s.openTrades.filter((t) => t.legacy).length,
+      note: 'Legacy trades (before the test) are kept in history but left out of the per-strategy comparison. The desk does not stop after 7 days.' }, td);
+  }
+
+  // Per-strategy results on the ONE shared wallet: own P&L, win rate, average after-cost result, signals, pause, TUNER.
+  strategyStatus(now = Date.now()) {
+    const s = this.state; const today = store.utcDay(now);
+    const names = (s.test && s.test.strategies) || CONFIG.test.strategies;
+    const res = strategyResults(s.closedTrades, s.openTrades, s.test, names, (ts) => store.utcDay(ts) === today);
+    const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, 0, now);
+    const hourly = s.signalsHourly || [];
+    for (const k of names) {
+      const sc = this.stratCfg(k); const sr = this.stratRisk(k, now); const sig = s.signals[k] || { scanPasses: 0, episodes: 0, passingNow: [] };
+      const cool = S.checkStrategyCooldown(sr, now);
+      const size = sc.sizeSol || CONFIG.paper.tradeSizeSol;
+      const limK = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, size, now);
+      const lastHour = hourly.length ? hourly[hourly.length - 1] : null;
+      Object.assign(res[k], {
+        enabled: Boolean(sc.enabled), sizeSol: size, maxRoundTripPct: sc.maxRoundTripPct,
+        risk: { consecutiveLosses: sr.consecutiveLosses, cooldownUntil: sr.cooldownUntil ? new Date(sr.cooldownUntil).toISOString() : null, dayPnlSol: R.r4(sr.dayPnlSol), paused: !cool.pass },
+        buying: { allowed: Boolean(sc.enabled) && cool.pass && limK.pass, reason: !sc.enabled ? 'disabled' : (!cool.pass ? cool.reason : limK.reason) },
+        signals: { scanPasses: sig.scanPasses, episodes: sig.episodes, passingNow: (sig.passingNow || []).length, lastSignalAt: sig.lastSignalAt || null,
+          currentHour: lastHour && lastHour[k] ? Object.assign({ hour: lastHour.hour }, lastHour[k]) : null },
+        signalsHourly: hourly.slice(-24).map((b) => ({ hour: b.hour, passes: (b[k] && b[k].passes) || 0, episodes: (b[k] && b[k].episodes) || 0 })),
+        tuner: k === 'pullback' ? { overrides: s.tuner.overrides || {} } : (s.tuner.byStrategy[k] || { overrides: {} }),
+        rules: k === 'pullback' ? { entry: 'CONFIG.entry', exits: CONFIG.exits } : sc
+      });
+    }
+    this.lastShared = { buying: { allowed: lim.pass, reason: lim.reason }, maxOpenTrades: CONFIG.risk.maxOpenTrades, dailyLossLimitSol: CONFIG.risk.dailyLossLimitSol, reviewBalanceSol: CONFIG.risk.reviewBalanceSol, wallet: 'one shared paper wallet' };
+    return res;
+  }
+
   // ---------- status for the API ----------
   status() {
     const s = this.state; const now = Date.now();
     const today = store.utcDay(now);
     const inTrades = s.openTrades.reduce((a, t) => a + t.sizeSol, 0);
     const buyFeesOpen = s.openTrades.reduce((a, t) => a + (t.buyFeeSol || 0), 0);
-    const openValue = s.openTrades.reduce((a, t) => a + (t.lastQuoteSol || 0) - CONFIG.paper.networkFeeSolPerSwap, 0);
+    const openValue = s.openTrades.reduce((a, t) => a + (t.lastQuoteSol || 0) + (t.realisedSol || 0) - CONFIG.paper.networkFeeSolPerSwap * (1 + (t.partials || []).length), 0);
     const cash = s.balanceSol - inTrades - buyFeesOpen;
     const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, now);
     const reviewNeeded = s.balanceSol < CONFIG.risk.reviewBalanceSol;
@@ -687,7 +1005,8 @@ class Desk {
         id: t.id, coin: t.symbol, mint: t.mint, openedAt: new Date(t.openedAt).toISOString(), minutesHeld: R.r2((now - t.openedAt) / MIN),
         sizeSol: t.sizeSol, liveSellQuoteSol: R.r4(t.lastQuoteSol), lastQuoteAt: new Date(t.lastQuoteAt).toISOString(),
         pnlSol: R.r4(t.pnlSol), pnlPct: R.r2(t.pnlPct), peakPnlPct: R.r2(t.peakPnlPct), quoteFailures: t.quoteFailures,
-        roundTripCostPct: t.entry && t.entry.roundTripCostPct, strategy: t.strategy || (t.entry && t.entry.strategy) || 'pullback', approvedBy: t.approvedBy
+        roundTripCostPct: t.entry && t.entry.roundTripCostPct, strategy: t.strategy || (t.entry && t.entry.strategy) || 'pullback', approvedBy: t.approvedBy,
+        legacy: Boolean(t.legacy), partials: (t.partials || []).length, realisedSol: R.r4(t.realisedSol || 0)
       })),
       teamChat: s.chat.slice(-CONFIG.team.chatShow).reverse(),
       agents: Object.values(s.agents),
@@ -704,7 +1023,11 @@ class Desk {
       latestReview: s.reviews[s.reviews.length - 1] || null,
       ai: { enabled: CONFIG.ai.enabled, agent: CONFIG.ai.agent, model: CONFIG.ai.enabled ? CONFIG.ai.model : null, callsToday: s.ai.day === today ? s.ai.calls : 0, dailyCap: CONFIG.ai.dailyCallCap, failures: s.ai.failures, blocks: s.ai.blocks },
       sources: sourceStatus(),
-      tuner: { lastRunAt: s.tuner && s.tuner.lastRunAt, lastAction: s.tuner && s.tuner.lastAction, overrides: (s.tuner && s.tuner.overrides) || {}, history: ((s.tuner && s.tuner.history) || []).slice(-5) },
+      tuner: { lastRunAt: s.tuner && s.tuner.lastRunAt, lastAction: s.tuner && s.tuner.lastAction, overrides: (s.tuner && s.tuner.overrides) || {}, byStrategy: (s.tuner && s.tuner.byStrategy) || {}, history: ((s.tuner && s.tuner.history) || []).slice(-5) },
+      test: this.testStatus(now),
+      strategies: this.strategyStatus(now),
+      strategyShared: this.lastShared || null,
+      lastScan: s.lastScan || null,
       config: CONFIG
     };
   }

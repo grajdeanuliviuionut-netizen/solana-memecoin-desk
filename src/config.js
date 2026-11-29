@@ -20,7 +20,9 @@ const CONFIG = {
     marketEveryMs: 60 * 1000,         // Market Data: DexScreener snapshot + 1-min price sample
     markEveryMs: 15 * 1000,           // Exit Monitor: fresh Jupiter sell quote per open trade
     reviewCheckEveryMs: 60 * 1000,    // how often we check whether the UTC day rolled over
-    tunerEveryMs: 60 * 60 * 1000      // TUNER: review entry knobs once an hour
+    tunerEveryMs: 60 * 60 * 1000,     // TUNER: review entry knobs once an hour
+    maxCandidatesPerScan: 8,          // CHIEF looks at most at 8 candidates per scan (signals are still all counted)
+    freshDiscoveryEveryMs: 2 * 60 * 1000 // FRESH scout: 1 GeckoTerminal call per run (5-min trending pages 1/2, new pools)
   },
 
   http: {
@@ -64,6 +66,19 @@ const CONFIG = {
       'picobAEvs6w7QEknPce34wAE4gknZA9v5tTonnmHYdX',  // picoSOL
       '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo', // PYUSD
       'USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB'   // USD1
+    ],
+    // Big, liquid Solana coins kept on the watch list for the RANGE strategy (re-seen at every discovery run,
+    // no extra API calls: DexScreener prices them in the normal 30-mint batches). A wrong/unknown mint simply has no SOL pair.
+    seedMints: [
+      ['DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', 'BONK'], ['EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm', 'WIF'],
+      ['7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr', 'POPCAT'], ['JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', 'JUP'],
+      ['6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN', 'TRUMP'], ['2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv', 'PENGU'],
+      ['9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump', 'Fartcoin'], ['MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5', 'MEW'],
+      ['ukHH6c7mMyiWCf1b9pnWe25TSpkDDt3H5pQZgZ74J82', 'BOME'], ['4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R', 'RAY'],
+      ['jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL', 'JTO'], ['HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3', 'PYTH'],
+      ['orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE', 'ORCA'], ['CzLSujWBLFsSjncfkh59rUFqvafWcY5tzedWJSuypump', 'GOAT'],
+      ['2qEHjDLDLbuBgRYvsxhc5D6uDWAivNFZGan56P1tpump', 'PNUT'], ['ED5nyyWEzpPPiWimP8vYm7sD7TD3LAt3Q3gRTWHzPJBY', 'MOODENG'],
+      ['63LfDmNb3MQ8mw9MtZ2To9bEA2M71kZUUGq5tiJxcqj9', 'GIGA']
     ],
     // symbol-based safety net (case-insensitive): stables, wrapped ETH/BTC and xxxSOL staking tokens
     skipSymbolPattern: '^(W?SOL|USDC|USDT|USDS|USDE|PYUSD|USD1|USDG|EURC|FDUSD|DAI|WETH|ETH|WBTC|BTC|CBBTC|ZBTC|TBTC|[A-Za-z]{0,8}SOL)$'
@@ -117,7 +132,7 @@ const CONFIG = {
     stopLossCooldownDays: 3,
     // Second entry type: momentum continuation (buy strength near the highs of an uptrend)
     momentum: {
-      enabled: true,
+      enabled: false,            // RETIRED for the 4-strategy test (too close to the live Phantom bot); code kept
       maxPullbackPct: 4,         // still within 4% of the 2-h high (not a pullback)
       minHistoryMin: 45,
       highWindowMin: 120,
@@ -199,10 +214,100 @@ const CONFIG = {
       { path: 'pullbackMinPct',     step: 0.5,   min: 3,      max: 8,      loosen: 'down' },
       { path: 'minM5Pct',           step: 0.05,  min: 0.15,   max: 0.5,    loosen: 'down' },
       { path: 'minBuySellRatio5m',  step: 0.05,  min: 1.05,   max: 1.3,    loosen: 'down' },
-      { path: 'minVolume5mUsd',     step: 100,   min: 200,    max: 2000,   loosen: 'down', integer: true },
-      { path: 'momentum.h1MinPct',  step: 0.25,  min: 0.5,    max: 3,      loosen: 'down' },
-      { path: 'momentum.h1MaxPct',  step: 1,     min: 8,      max: 15,     loosen: 'up' }
-    ]
+      { path: 'minVolume5mUsd',     step: 100,   min: 200,    max: 2000,   loosen: 'down', integer: true }
+    ],
+    // Each test strategy has its OWN knobs, steps, floors and ceilings (paths are inside CONFIG.strategies.<name>).
+    // The pullback strategy uses `knobs` above (paths inside CONFIG.entry). Never: risk, safety, cost caps, size, mode.
+    strategyKnobs: {
+      flush: [
+        { path: 'minDropPct',          step: 1,     min: 10,     max: 16,      loosen: 'down' },
+        { path: 'heavyVolumeMultiple', step: 0.25,  min: 1.5,    max: 3,       loosen: 'down' },
+        { path: 'minBuySellRatio5m',   step: 0.05,  min: 1.1,    max: 1.5,     loosen: 'down' },
+        { path: 'minAboveLowPct',      step: 0.25,  min: 0.5,    max: 2,       loosen: 'down' },
+        { path: 'minLiquidityUsd',     step: 10000, min: 80000,  max: 150000,  loosen: 'down', integer: true }
+      ],
+      range: [
+        { path: 'bottomZonePct',       step: 2.5,   min: 15,     max: 30,      loosen: 'up' },
+        { path: 'minRangeWidthPct',    step: 0.5,   min: 2,      max: 5,       loosen: 'down' },
+        { path: 'minLiquidityUsd',     step: 100000, min: 750000, max: 1500000, loosen: 'down', integer: true }
+      ],
+      fresh: [
+        { path: 'minLiquidityUsd',     step: 5000,  min: 25000,  max: 50000,   loosen: 'down', integer: true },
+        { path: 'minTxns',             step: 25,    min: 100,    max: 300,     loosen: 'down', integer: true },
+        { path: 'minBuySellRatio',     step: 0.05,  min: 1.25,   max: 1.8,     loosen: 'down' }
+      ]
+    }
+  },
+
+  // ---------- 7-day strategy test: four strategies side by side, ONE shared 2.0 SOL paper wallet ----------
+  // Shared (whole desk): max 3 open, max 0.3 SOL in trades, -0.2 SOL daily stop, REVIEW NEEDED below 1.5 SOL.
+  // Per strategy: its own trade size, cost cap, exits, TUNER knobs, signal counts and 3-loss / 3-h cooldown.
+  test: {
+    id: 'four-strategies-7d-2026-11',
+    days: 7,                      // flagged complete after 7 days; the desk does NOT stop by itself
+    strategies: ['pullback', 'flush', 'range', 'fresh']
+  },
+
+  strategies: {
+    pullback: {                   // rules live in CONFIG.entry; exits in CONFIG.exits
+      enabled: true, sizeSol: 0.1, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3
+    },
+    flush: {
+      enabled: true, sizeSol: 0.1, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
+      minAgeDays: 2,
+      minLiquidityUsd: 100000,
+      minDropPct: 12,             // high -> later low inside the last 60 min (own 1-min samples), or DexScreener h1 <= -12%
+      dropWindowMin: 60,
+      minHistoryMin: 30,          // need >= 30 min of samples in the window to measure the drop from history
+      // "Heavy volume": the last hour traded at least 2x the average hourly volume of the last 24 h
+      // (DexScreener volume.h1 >= 2 * volume.h24 / 24).
+      heavyVolumeMultiple: 2,
+      minBuySellRatio5m: 1.2,     // last 5 min: buys / sells (DexScreener txns.m5)
+      minAboveLowPct: 1,          // price at least 1% above the low of the drop
+      maxAboveLowPct: 6,          // and not more than 6% above it (otherwise the rebound already happened)
+      takeProfitPct: 5, stopLossPct: -4,
+      notUpCheckMin: 30,          // at 30 min: sell if after-cost P&L <= 0
+      maxHoldMin: 60              // hard cap if it was up at 30 min but never reached +5%
+    },
+    range: {
+      enabled: true, sizeSol: 0.1, maxRoundTripPct: 0.5, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
+      minLiquidityUsd: 1000000,
+      bottomZonePct: 20,          // price in the bottom 20% of the 24h high-low range
+      minRangeWidthPct: 3,        // (high-low)/low >= 3%, so the middle of the range is worth more than the costs
+      // 24h high/low: GeckoTerminal hourly candles (24 x 1h, SOL-priced) + own samples + current price,
+      // refreshed every 45 min per coin, at most 1 GT call per market tick.
+      rangeUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/hour?aggregate=1&limit=24&currency=token&token={mint}',
+      rangeRefreshMin: 45,
+      rangeFetchPerTick: 1,
+      // "5-min candle turns up": built from the desk's own 1-min samples. Latest candle = samples in the last
+      // 5 min (+ current price), previous candle = the 5 min before. Turns up = close > open AND close > previous
+      // close AND DexScreener m5 > 0.
+      candleMin: 5,
+      takeProfitPct: 3, stopLossPct: -2.5, maxHoldMin: 180   // + exit when price reaches the range middle
+    },
+    fresh: {
+      enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
+      minPoolAgeMin: 5, maxPoolAgeMin: 30,
+      minLiquidityUsd: 30000,
+      minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
+      minBuySellRatio: 1.4,       // buys / sells since creation
+      // One GT call per fresh-scout run, rotating through this list. 5-min trending pages surface the young
+      // (graduated) pools that already have liquidity; new_pools page 1 only spans ~1 min of tiny bonding curves.
+      freshUrls: [
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2&duration=5m',
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',
+        'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1'
+      ],
+      minReserveToWatchUsd: 15000, // GT reserve needed to put a new pool on the fresh watch list
+      maxFreshWatch: 60,
+      // Safety is the desk's strict rule: mint AND freeze authority revoked, top-10 holders <= 35%
+      // (RugCheck, then Solana RPC fallback). If safety cannot be verified: skip.
+      partialAtPct: 15,           // sell half at +15% after costs
+      partialFraction: 0.5,
+      trailPoints: 10,            // the other half: exit when its own % drops 10 points below its peak
+      stopLossPct: -10, maxHoldMin: 45
+    }
   },
 
   review: {

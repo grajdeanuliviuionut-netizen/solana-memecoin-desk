@@ -41,8 +41,18 @@ app.get('/api/trades.csv', (req, res) => {
 app.get('/api/radar', (req, res) => {
   try { res.json(buildRadar(state, Date.now())); } catch (e) { res.status(500).json({ error: e.message }); }
 });
+// Same array as before; optional filters: ?strategy=flush and/or ?test=1 (only trades of the 7-day test).
 app.get('/api/trades', (req, res) => {
-  try { res.json(slimTrades(state.closedTrades, 300)); } catch (e) { res.status(500).json({ error: e.message }); }
+  try {
+    let list = state.closedTrades;
+    if (req.query.strategy) list = list.filter((t) => (t.strategy || (t.entry && t.entry.strategy) || 'pullback') === String(req.query.strategy));
+    if (req.query.test === '1' || req.query.test === 'true') list = list.filter((t) => !t.legacy && state.test && t.openedAt >= state.test.startedAt);
+    res.json(slimTrades(list, Number(req.query.limit) > 0 ? Math.min(5000, Number(req.query.limit)) : 300));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Per-strategy results of the 7-day test (also inside /api/status as status.strategies)
+app.get('/api/strategies', (req, res) => {
+  try { const now = Date.now(); res.json({ test: desk.testStatus(now), strategies: desk.strategyStatus(now), shared: desk.lastShared || null, lastScan: state.lastScan || null }); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/reviews', (req, res) => res.json(state.reviews.slice().reverse()));
@@ -52,6 +62,8 @@ const server = app.listen(Number(process.env.PORT) || 3000, () => {
   const port = server.address().port;
   console.log(`[desk] solana-memecoin-desk (PAPER) listening on port ${port} – open http://localhost:${port}`);
   console.log(`[desk] state file: ${store.STATE_PATH}`);
+  const td = desk.testStatus();
+  console.log(`[desk] strategy test ${td ? td.id + ' ' + td.label + ' (started ' + td.startedAt + ')' : 'none'}: ${Object.entries(CONFIG.strategies).filter(([, v]) => v.enabled).map(([k, v]) => k + ' ' + v.sizeSol + ' SOL').join(', ')}; momentum ${CONFIG.entry.momentum.enabled ? 'ON' : 'retired'}`);
   console.log(`[desk] AI second opinion for CHIEF: ${CONFIG.ai.enabled ? 'ON (model ' + CONFIG.ai.model + ')' : 'OFF (no XAI_API_KEY)'}`);
 });
 
@@ -66,6 +78,8 @@ setInterval(safe(() => desk.runMarket()), CONFIG.schedule.marketEveryMs);
 setInterval(safe(() => desk.runMark()), CONFIG.schedule.markEveryMs);
 setInterval(safe(() => desk.rollDay()), CONFIG.schedule.reviewCheckEveryMs);
 setInterval(safe(() => desk.runTuner()), CONFIG.schedule.tunerEveryMs);
+setInterval(safe(() => desk.runFreshDiscovery()), CONFIG.schedule.freshDiscoveryEveryMs);
+setTimeout(safe(() => desk.runFreshDiscovery()), 45000); // after the first discovery burst
 setTimeout(safe(() => desk.runTuner()), 15000); // first look 15 s after start, then hourly
 
 function shutdown(sig) {
