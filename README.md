@@ -84,6 +84,19 @@ Definitions:
 - **Trades since creation** (fresh): DexScreener `txns.h1` buys + sells (the pool is younger than 1 h).
 - **Unsellable positions**: if Jupiter answers "No routes found" for 6 sell quotes in a row (liquidity pulled), the
   rest of the position is booked at **0 SOL** (other quote failures still close at the last good quote).
+- **Fresh pools LP gate** (strict, `CONFIG.strategies.fresh.lpCheck`): buy only if ≥ 90% of the pool's LP is verifiably
+  locked or burned. Checked after the normal safety rules, fresh strategy only:
+  1. RugCheck report → the market whose pubkey is our pool → `lp.lpLockedPct` (RugCheck covers pump AMM, Raydium,
+     Meteora DAMM, Orca, … ; Meteora DLMM shows 0% because DLMM liquidity is always withdrawable → rejected).
+  2. If RugCheck failed or has no LP data for the pool: Solana RPC, by the program that owns the pool account:
+     - **PumpSwap** (`pAMMBay6…`): reads the pool's `lp_supply` and the LP mint's current supply; burned share =
+       1 − supply / lp_supply. pump.fun graduations burn 100%; pools created by hand keep their LP (≈ 0%) → rejected.
+       A pool with < 1,000,000 LP units left is treated as empty (0%).
+     - **Bonding curves** (pump.fun `6EF8…`, Meteora DBC `dbci…`, Raydium LaunchLab `LanM…`): nobody can withdraw → 100%.
+     - **Anything else** (Meteora DLMM / DAMM v1 / v2, Raydium AMM v4 / CPMM, Orca, …): not checked on-chain → unverified.
+  3. Unverified (RPC error, unknown program, missing data) → **no buy**. Every rejection is written to the team chat
+     and counted in `status.strategies.fresh.lpCheck` (`total`, `notLocked`, `unverified`, last 20) and in the
+     `[scan]` line as `LP_reject=`.
 - Fresh pools safety stays strict: mint AND freeze authority revoked, top-10 holders ≤ 35% (RugCheck, then the Solana
   RPC fallback). If safety can't be verified, no buy.
 

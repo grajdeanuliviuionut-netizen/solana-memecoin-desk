@@ -11,7 +11,7 @@ const R = require('./rules');
 const { computeStats, statsByStrategy, strategyResults, performanceReview } = require('./stats');
 const S = require('./strategies');
 const { chiefSecondOpinion } = require('./ai');
-const { fetchSafetyFromRpc, rugcheckErrorText } = require('./safety-rpc');
+const { fetchSafetyFromRpc, rugcheckErrorText, rpcCall } = require('./safety-rpc');
 const tuner = require('./tuner');
 
 const MIN = 60 * 1000;
@@ -519,7 +519,7 @@ class Desk {
     for (let i = 0; turn.some((k) => byStrat[k][i]); i++) for (const k of turn) if (byStrat[k][i]) candidates.push(byStrat[k][i]);
     this.save();
 
-    const pass = { RISK: 0, SAFETY: 0, COST: 0, CHIEF: 0 }; const before = s.closedTrades.length + s.openTrades.length;
+    const pass = { RISK: 0, SAFETY: 0, COST: 0, CHIEF: 0, LP_reject: 0 }; const before = s.closedTrades.length + s.openTrades.length;
     this.scanPass = pass;
     const maxC = CONFIG.schedule.maxCandidatesPerScan || 8;
     for (const c of candidates.slice(0, maxC)) {
@@ -531,7 +531,7 @@ class Desk {
       passing: Object.fromEntries(Object.entries(byStrat).map(([k, list]) => [k, list.filter((c) => c.strategy === k).map((c) => (s.market[c.mint] && s.market[c.mint].symbol) || c.mint.slice(0, 6))])) };
     // ONE log line per scan
     const watched = Object.keys(s.watchlist).length;
-    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} LP_reject=${pass.LP_reject} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
   }
 
   // Signals = entry-rule passes before RISK / SAFETY / COST / CHIEF. scanPasses counts every scan a coin passes;
@@ -624,6 +624,17 @@ class Desk {
           safety.numbers = Object.assign({ source: report.source, unknownOwnerCount: report.unknownOwnerCount || 0, pdaExcludedCount: report.pdaExcludedCount || 0 }, safety.numbers);
           if (safety.pass) safety.reason = `[${report.source}] ${safety.reason}`;
         }
+        // FRESH only: the pool's LP must be verifiably locked or burned (strict: unverified = no buy)
+        const lc = CONFIG.strategies.fresh.lpCheck;
+        if (safety.pass && strat === 'fresh' && lc && lc.enabled) {
+          const lp = S.checkLpLock(await this.lpLockInfo(m, report), lc);
+          safety.numbers = Object.assign({}, safety.numbers, lp.numbers);
+          if (lp.pass) safety.reason = `${safety.reason}; ${lp.reason}`;
+          else {
+            safety = { pass: false, reason: `LP check: ${lp.reason}`, numbers: safety.numbers };
+            this.countLpReject(lp.kind, sym, m.pairAddress, lp.reason);
+          }
+        }
         this.agent('SAFETY', { status: s.agents.SAFETY.status === 'error' && !report ? 'error' : 'idle', runs: s.agents.SAFETY.runs + 1 });
         ok = add('SAFETY', safety);
       }
@@ -703,6 +714,50 @@ class Desk {
     } finally {
       this.running.buy = false;
     }
+  }
+
+  // ---------- SAFETY: LP lock / burn facts for a fresh pool ----------
+  // Returns { lockedPct, source, poolType } or { unverified, source, poolType }.
+  async lpLockInfo(m, report) {
+    const lc = CONFIG.strategies.fresh.lpCheck; const s = this.state;
+    const pool = m && m.pairAddress;
+    if (!pool) return { unverified: 'pool address missing' };
+    const fromRug = S.lpFromRugcheck(report, pool);
+    if (fromRug) return fromRug;
+    s.lpCache = s.lpCache || {};
+    const hit = s.lpCache[pool];
+    if (hit && Date.now() - hit.at < lc.cacheSeconds * 1000) return hit.info;
+    let info;
+    const acc = await rpcCall(fetchJson, 'getAccountInfo', [pool, { encoding: 'base64', commitment: 'confirmed' }]);
+    if (!acc.ok || !acc.result || !acc.result.value) info = { unverified: `pool account: ${acc.error || 'not found'}`, source: 'solana-rpc', poolType: m.dexId || 'unknown' };
+    else {
+      const owner = acc.result.value.owner;
+      if (lc.lockedByDesignPrograms[owner]) info = { lockedPct: 100, source: 'program (locked by design)', poolType: lc.lockedByDesignPrograms[owner] };
+      else if (owner === lc.pumpSwapProgram) {
+        const pp = S.parsePumpSwapPool(acc.result.value.data[0]);
+        if (!pp) info = { unverified: 'PumpSwap pool account too short', source: 'solana-rpc', poolType: 'PumpSwap' };
+        else if (BigInt(pp.lpSupply) < BigInt(lc.minPoolLpSupplyRaw)) info = { lockedPct: 0, source: 'solana-rpc', poolType: 'PumpSwap (pool nearly empty)' };
+        else {
+          const sup = await rpcCall(fetchJson, 'getTokenSupply', [pp.lpMint, { commitment: 'confirmed' }]);
+          if (!sup.ok || !sup.result || !sup.result.value) info = { unverified: `LP mint supply: ${sup.error || 'missing'}`, source: 'solana-rpc', poolType: 'PumpSwap' };
+          else info = { lockedPct: S.burnedPct(pp.lpSupply, sup.result.value.amount), source: 'solana-rpc (LP burned)', poolType: 'PumpSwap' };
+        }
+      } else info = { unverified: `pool program ${owner.slice(0, 8)}… (${m.dexId || 'unknown DEX'}) is not one we can check on-chain and RugCheck has no LP data`, source: 'solana-rpc', poolType: m.dexId || 'unknown' };
+    }
+    if (!info.unverified || /not one we can check/.test(info.unverified)) s.lpCache[pool] = { at: Date.now(), info };
+    for (const [k, v] of Object.entries(s.lpCache)) if (Date.now() - v.at > 10 * 60 * 1000) delete s.lpCache[k];
+    return info;
+  }
+
+  countLpReject(kind, sym, pool, reason) {
+    const s = this.state;
+    const r = s.lpRejects || (s.lpRejects = { total: 0, notLocked: 0, unverified: 0, last: [] });
+    r.total++;
+    if (kind === 'not_locked') r.notLocked++; else r.unverified++;
+    r.last.push({ at: new Date().toISOString(), coin: sym, pool, kind, reason });
+    if (r.last.length > 20) r.last.splice(0, r.last.length - 20);
+    if (this.scanPass) this.scanPass.LP_reject = (this.scanPass.LP_reject || 0) + 1;
+    this.say('SAFETY', `${sym}: FRESH LP check rejected the buy – ${reason}`, { pool, kind, lpRejectsTotal: r.total }, 'veto', 'CHIEF');
   }
 
   // ---------- EXECUTOR: second buy quote, 5 s after the Chief approves ----------
@@ -990,6 +1045,7 @@ class Desk {
         signals: { scanPasses: sig.scanPasses, episodes: sig.episodes, passingNow: (sig.passingNow || []).length, lastSignalAt: sig.lastSignalAt || null,
           currentHour: lastHour && lastHour[k] ? Object.assign({ hour: lastHour.hour }, lastHour[k]) : null },
         signalsHourly: hourly.slice(-24).map((b) => ({ hour: b.hour, passes: (b[k] && b[k].passes) || 0, episodes: (b[k] && b[k].episodes) || 0 })),
+        lpCheck: k === 'fresh' ? Object.assign({ enabled: Boolean(sc.lpCheck && sc.lpCheck.enabled), minLockedOrBurnedPct: sc.lpCheck && sc.lpCheck.minLockedOrBurnedPct }, s.lpRejects || { total: 0, notLocked: 0, unverified: 0, last: [] }) : undefined,
         tuner: k === 'pullback' ? { overrides: s.tuner.overrides || {} } : (s.tuner.byStrategy[k] || { overrides: {} }),
         rules: k === 'pullback' ? { entry: 'CONFIG.entry', exits: CONFIG.exits } : sc
       });

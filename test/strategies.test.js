@@ -152,9 +152,14 @@ test('fresh exits: -10% stop, half sold at +15%, the rest trails 10 points off i
 // ---------- Desk: one shared wallet, per-strategy accounting and pauses ----------
 function stubFetch(opts) {
   const seen = [];
-  const f = async (url) => {
+  const f = async (url, init) => {
     const u = String(url); seen.push(u);
-    if (u.includes('rugcheck')) return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })) }) };
+    if (u.includes('rugcheck')) {
+      const mint = /tokens\/([^/]+)\/report/.exec(u)[1];
+      return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })),
+        markets: [{ pubkey: `Pool-${mint}`, marketType: 'pump_fun_amm', lp: { lpLockedPct: opts.lpPct ? opts.lpPct(mint) : 100, lpTotalSupply: 1000 } }] }) };
+    }
+    if (opts.rpc && u.includes('mainnet-beta')) return opts.rpc(init);
     if (u.includes('inputMint=So111')) {
       const amt = Number(/amount=(\d+)/.exec(u)[1]);
       return { status: 200, ok: true, json: async () => ({ outAmount: String(amt * 50), priceImpactPct: '0.001' }) };
@@ -166,15 +171,15 @@ function stubFetch(opts) {
 }
 const sig = (reason) => ({ pass: true, stage: 'signal', reason, numbers: { rangeMid: 1.05 } });
 
-async function withDesk(fn, sellRatio = () => 0.996) {
+async function withDesk(fn, sellRatio = () => 0.996, extra = {}) {
   http._resetForTests();
   CONFIG.cost.reQuoteDelayMs = 0;
   const { Desk } = require('../src/team');
   const state = store.freshState();
   const desk = new Desk(state);
-  const { f, seen } = stubFetch({ sellRatio });
+  const { f, seen } = stubFetch(Object.assign({ sellRatio }, extra));
   const real = globalThis.fetch; globalThis.fetch = f;
-  const add = (mint, extra = {}) => { state.watchlist[mint] = { mint, symbol: mint.slice(0, 4), lastSeen: Date.now(), sources: [] }; state.market[mint] = { mint, symbol: mint.slice(0, 4), priceNative: 1, liquidityUsd: 3e6, ...extra }; };
+  const add = (mint, extra = {}) => { state.watchlist[mint] = { mint, symbol: mint.slice(0, 4), lastSeen: Date.now(), sources: [] }; state.market[mint] = { mint, symbol: mint.slice(0, 4), priceNative: 1, liquidityUsd: 3e6, pairAddress: `Pool-${mint}`, ...extra }; };
   try { await fn({ desk, state, add, seen }); } finally { globalThis.fetch = real; }
 }
 
@@ -396,4 +401,73 @@ test('range: own hourly buckets give a 24h range without GeckoTerminal once they
   for (let i = 23; i >= 0; i--) desk.noteOwnRange(m2, now - i * H, i > 10 ? 1.2 : 1 + i * 0.01);
   const r = desk.rangeFor(m2, now);
   assert.equal(r.source, 'own'); assert.equal(r.high, 1.2); assert.equal(r.low, 1.0);
+});
+
+
+// ---------- FRESH: LP locked / burned gate ----------
+const LC = CONFIG.strategies.fresh.lpCheck;
+
+function pumpSwapAccount(lpSupply) {
+  const d = Buffer.alloc(301);
+  d.fill(7, 107, 139); // lp mint bytes
+  d.writeBigUInt64LE(BigInt(lpSupply), 203);
+  return d.toString('base64');
+}
+
+test('LP helpers: PumpSwap pool parsing, burned share, RugCheck market match and the 90% rule', () => {
+  const pp = S.parsePumpSwapPool(pumpSwapAccount('4193388282604'));
+  assert.equal(pp.lpSupply, '4193388282604');
+  assert.equal(pp.lpMint, S.encodeBase58(Buffer.alloc(32, 7)));
+  assert.equal(S.burnedPct('4193388282604', '0'), 100);                    // pump.fun graduation: all LP burned
+  assert.ok(S.burnedPct('9219002115196', '9219002115096') < 0.01);       // hand-made pool: nothing burned
+  const rep = { lpMarkets: [{ pubkey: 'P1', marketType: 'pump_fun_amm', lpLockedPct: 100 }, { pubkey: 'P2', marketType: 'meteoraDlmm', lpLockedPct: 0 }] };
+  assert.deepEqual(S.lpFromRugcheck(rep, 'P1'), { lockedPct: 100, source: 'rugcheck', poolType: 'pump_fun_amm' });
+  assert.equal(S.lpFromRugcheck(rep, 'P3'), null);
+  assert.equal(S.checkLpLock({ lockedPct: 90, source: 'x', poolType: 'y' }, LC).pass, true);
+  assert.equal(S.checkLpLock({ lockedPct: 89.9, source: 'x', poolType: 'y' }, LC).kind, 'not_locked');
+  assert.equal(S.checkLpLock({ unverified: 'no data' }, LC).kind, 'unverified');
+  const R = require('../src/rules');
+  const slim = R.slimRugcheckReport({ markets: [{ pubkey: 'P1', marketType: 'pump_fun_amm', lp: { lpLockedPct: 100, lpTotalSupply: 5 } }], topHolders: [] }, CONFIG.safety);
+  assert.deepEqual(slim.lpMarkets, [{ pubkey: 'P1', marketType: 'pump_fun_amm', lpLockedPct: 100, lpTotalSupply: 5 }]);
+});
+
+test('LP gate in the desk: RugCheck LP not locked rejects the fresh buy, logs it and counts it; other strategies are not checked', async () => {
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshUnlocked'); add('FlushUnlocked');
+    await desk.chiefConsider({ mint: 'FreshUnlocked', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 0);
+    assert.match(state.decisions[state.decisions.length - 1].reason, /SAFETY vetoed: LP check: only 0% of the LP is locked\/burned/);
+    assert.ok(state.chat.some((m) => m.from === 'SAFETY' && /FRESH LP check rejected the buy/.test(m.text)));
+    assert.equal(state.lpRejects.total, 1); assert.equal(state.lpRejects.notLocked, 1);
+    await desk.chiefConsider({ mint: 'FlushUnlocked', strategy: 'flush', signal: sig('flush ok') });
+    assert.equal(state.openTrades.length, 1); // flush has no LP rule
+    const st = desk.status();
+    assert.equal(st.strategies.fresh.lpCheck.total, 1);
+    assert.equal(st.strategies.fresh.lpCheck.minLockedOrBurnedPct, 90);
+  }, () => 0.996, { lpPct: () => 0 });
+});
+
+test('LP gate on-chain when RugCheck has no LP data: PumpSwap burned passes, PumpSwap unburned / unknown program / RPC failure are rejected', async () => {
+  const run = async (rpc, expectOpen, expectRe) => {
+    await withDesk(async ({ desk, state, add }) => {
+      add('FreshChain1');
+      state.market.FreshChain1.pairAddress = 'NotInRugcheck';
+      await desk.chiefConsider({ mint: 'FreshChain1', strategy: 'fresh', signal: sig('fresh ok') });
+      assert.equal(state.openTrades.length, expectOpen ? 1 : 0, JSON.stringify(state.decisions.slice(-1)));
+      if (expectRe) assert.match(state.decisions[state.decisions.length - 1].reason, expectRe);
+      if (expectOpen) assert.match(state.chat.filter((m) => m.from === 'SAFETY' && m.decision === 'approve').pop().text, /LP locked\/burned/);
+    }, () => 0.996, { rpc });
+  };
+  const ok = (result) => ({ status: 200, ok: true, json: async () => ({ jsonrpc: '2.0', id: 1, result }) });
+  const pumpRpc = (supply) => async (init) => {
+    const b = JSON.parse(init.body);
+    if (b.method === 'getAccountInfo') return ok({ value: { owner: LC.pumpSwapProgram, data: [pumpSwapAccount('4193388282604'), 'base64'] } });
+    if (b.method === 'getTokenSupply') return ok({ value: { amount: supply, decimals: 9 } });
+    return ok(null);
+  };
+  await run(pumpRpc('0'), true);
+  await run(pumpRpc('4193388282504'), false, /only 0% of the LP/);
+  await run(async () => ok({ value: { owner: 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo', data: ['', 'base64'] } }), false, /could not be verified .*not one we can check/);
+  await run(async () => ok({ value: { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', data: ['', 'base64'] } }), true);
+  await run(async () => ({ status: 429, ok: false, json: async () => ({}) }), false, /could not be verified/);
 });

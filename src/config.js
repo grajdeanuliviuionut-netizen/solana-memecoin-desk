@@ -307,6 +307,25 @@ const CONFIG = {
       maxFreshWatch: 60,
       // Safety is the desk's strict rule: mint AND freeze authority revoked, top-10 holders <= 35%
       // (RugCheck, then Solana RPC fallback). If safety cannot be verified: skip.
+      // LP lock / burn gate (strict): buy only if >= 90% of the pool's LP is verifiably locked or burned.
+      //  1) RugCheck report: markets[pubkey == our pool].lp.lpLockedPct (covers pump AMM, Raydium, Meteora DAMM, ...)
+      //  2) else on-chain (Solana RPC) by the pool account's program:
+      //     - PumpSwap (pAMMBay6...): pool.lp_supply vs the LP mint's current supply -> burned share
+      //       (pump.fun graduations burn 100% of LP; pools made by hand keep it withdrawable)
+      //     - bonding curves (pump.fun, Meteora DBC, Raydium LaunchLab): nobody can withdraw -> locked by design
+      //     - anything else (Meteora DLMM / DAMM, Raydium AMM v4 / CPMM, Orca, ...): unverified -> no buy
+      lpCheck: {
+        enabled: true,
+        minLockedOrBurnedPct: 90,
+        minPoolLpSupplyRaw: 1000000, // a PumpSwap pool with fewer LP units than this is (nearly) empty
+        pumpSwapProgram: 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA',
+        lockedByDesignPrograms: {
+          '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P': 'pump.fun bonding curve',
+          'dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN': 'Meteora DBC bonding curve',
+          'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj': 'Raydium LaunchLab bonding curve'
+        },
+        cacheSeconds: 60
+      },
       partialAtPct: 15,           // sell half at +15% after costs
       partialFraction: 0.5,
       trailPoints: 10,            // the other half: exit when its own % drops 10 points below its peak
