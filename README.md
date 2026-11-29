@@ -1,4 +1,4 @@
-# solana-memecoin-desk — PAPER trading desk (live Solana data, 11-agent team)
+# solana-memecoin-desk — PAPER trading desk (live Solana data, 11-agent team, 4-strategy test)
 
 **What this is, in plain English:** a bot that watches real Solana memecoin markets all day and *pretends* to trade with a 2.0 SOL paper wallet. Prices, liquidity and trading costs all come from the live market (GeckoTerminal, DexScreener, RugCheck, Solana RPC as a safety fallback, Jupiter), so the paper results reflect what real trading would have cost. A team of 11 small "agents" each do one job. A **Chief** agent makes the final call on every buy, and any agent can veto. You watch it all on a web dashboard marked **PAPER**.
 
@@ -52,6 +52,51 @@ Environment variables (all optional):
 5. Open the generated domain to see the dashboard. The deploy log has one `[scan] ...` line per minute (see Logs below).
 
 ---
+
+## 7-day strategy test: four strategies side by side (from 29 Nov 2026)
+
+Four strategies run at the same time on **one shared 2.0 SOL paper wallet**. Every trade is tagged with its
+strategy, and results are kept per strategy so we can see which one makes money **after all costs** (price impact
+and DEX fees inside the Jupiter quotes, slippage between the two buy quotes, plus 0.0001 SOL network fee per swap).
+Trades from before the test are tagged `legacy`: they stay in the history and CSV but are left out of the comparison.
+The desk shows "day X of 7" and flags the test complete after 7 days; it does not stop by itself.
+Momentum continuation is retired (`CONFIG.entry.momentum.enabled = false`, code kept).
+
+| | pullback | flush rebound | big-coin range | fresh pools |
+|---|---|---|---|---|
+| Size | 0.1 SOL | 0.1 SOL | 0.1 SOL | 0.05 SOL |
+| Round-trip cost cap (Jupiter quotes) | 0.8% | 0.8% | **0.5%** | 0.8% |
+| Coins | watch list, liq $60k–3M, ≥ 1 day | watch list, liq ≥ $100k, ≥ 2 days | watch list + big-coin seeds, liq ≥ $1M | GeckoTerminal 5-min trending / new pools, 5–30 min old, liq ≥ $30k |
+| Entry | 4–16% pullback + bounce (`CONFIG.entry`) | fell ≥ 12% inside 60 min **on heavy volume**; last 5 min buys/sells ≥ 1.2 and price 1–6% above the low of the drop | price in the bottom 20% of the 24h high–low range (range ≥ 3% wide) **and the 5-min candle turns up** | ≥ 150 trades since creation, buys/sells since creation ≥ 1.4 |
+| Exits (after costs) | +4% / −3.5% / lock / 30-min bounce check / 60 min | +5% / −4% / out at 30 min if P&L ≤ 0 / 60-min cap | +3% or the range middle, whichever first / −2.5% / 3 h | half at +15%, the rest trails 10 points below its own peak / −10% / 45 min |
+
+Definitions:
+- **Drop** (flush): the biggest high→later-low fall in the desk's own 1-min samples of the last 60 min (needs ≥ 30 min
+  of samples), or DexScreener's h1 change if that shows a bigger fall. **Low of the drop** = lowest price after that high.
+- **Heavy volume** (flush): DexScreener `volume.h1 ≥ 2 × volume.h24 / 24` (the last hour traded at least twice the
+  average hour of the last day).
+- **24h range** (range): high/low of 24 GeckoTerminal hourly candles (SOL-priced), merged with own samples and the
+  current price; refreshed every 45 min per coin, at most one GeckoTerminal call per market tick.
+- **5-min candle turns up** (range): candles built from own 1-min samples: the latest 5 min (plus the current price) and
+  the 5 min before. Turns up = close > open AND close > previous close AND DexScreener m5 > 0.
+- **Trades since creation** (fresh): DexScreener `txns.h1` buys + sells (the pool is younger than 1 h).
+- Fresh pools safety stays strict: mint AND freeze authority revoked, top-10 holders ≤ 35% (RugCheck, then the Solana
+  RPC fallback). If safety can't be verified, no buy.
+
+Shared vs per strategy:
+- **Shared** (whole desk): one wallet; max 3 open trades; max 0.3 SOL in trades; −0.2 SOL daily stop; REVIEW NEEDED
+  below 1.5 SOL; the 6-h re-trade and 3-day stop-loss rules per coin.
+- **Per strategy**: size, cost cap, exits, 3 losses in a row → that strategy pauses 3 h (the others keep trading),
+  TUNER knobs with their own steps / floors / ceilings (`CONFIG.tuner.knobs` for pullback,
+  `CONFIG.tuner.strategyKnobs` for the others), and signal counts.
+- **Signals** = coins that pass a strategy's entry rules before RISK / SAFETY / COST / CHIEF. `scanPasses` counts every scan
+  a coin passes; `episodes` counts a coin once each time it starts passing. Hourly buckets are kept for 8 days.
+- The TUNER waits 3 h after the test start before its first loosen step, then works per strategy every hour.
+
+Where to see it: `GET /api/status` → `strategies.{pullback,flush,range,fresh}` (trades, wins, win rate, average after-cost
+% and SOL per trade, P&L, open trades, pause, signals, TUNER overrides), `test` (day X of 7) and `lastScan`;
+`GET /api/strategies` (the same, on its own); `GET /api/trades?strategy=flush&test=1`; the CSV has `strategy` and
+`legacy` columns. The `[scan]` log line shows `SIG pullback=… flush=… range=… fresh=…`.
 
 ## Dashboard and API
 

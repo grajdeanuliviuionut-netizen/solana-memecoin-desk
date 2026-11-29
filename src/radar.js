@@ -75,7 +75,8 @@ function buildRadar(state, now = Date.now(), cfg = CONFIG.entry) {
     const h = ((state.history || {})[t.mint] || []).filter((x) => x[0] >= t.openedAt);
     openPaths[t.id] = entry > 0 ? downsample(h.map((x) => [x[0], R.r2((x[1] / entry - 1) * 100)]), 60) : [];
   }
-  return { at: new Date(now).toISOString(), stages: STAGES, funnel, coins, openPaths, rules: cfg };
+  // additive: what each test strategy saw on the last scan (signals, universe sizes, passing coins)
+  return { at: new Date(now).toISOString(), stages: STAGES, funnel, coins, openPaths, rules: cfg, strategyScan: state.lastScan || null, freshWatch: Object.keys(state.freshWatch || {}).length };
 }
 
 function slimTrades(trades, limit = 300) {
@@ -84,7 +85,8 @@ function slimTrades(trades, limit = 300) {
     openedAt: new Date(t.openedAt).toISOString(), closedAt: new Date(t.closedAt).toISOString(),
     minutesHeld: R.r2((t.closedAt - t.openedAt) / MIN),
     sizeSol: t.sizeSol, pnlSol: R.r4(t.pnlSol), pnlPct: R.r2(t.pnlPct), peakPnlPct: R.r2(t.peakPnlPct),
-    exitReason: t.exitReason, exitNote: t.exitNote, strategy: t.strategy || (t.entry && t.entry.strategy) || 'pullback'
+    exitReason: t.exitReason, exitNote: t.exitNote, strategy: t.strategy || (t.entry && t.entry.strategy) || 'pullback',
+    legacy: Boolean(t.legacy), partials: (t.partials || []).length
   }));
 }
 

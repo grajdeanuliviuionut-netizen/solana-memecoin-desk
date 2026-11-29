@@ -368,7 +368,11 @@ test('cost cap is 0.8%: 0.8% passes, 0.9% is rejected', () => {
   assert.equal(R.checkCost(1e8, 0.991e8, CONFIG.cost, 0.0001).pass, false); // 0.9%
 });
 
-test('momentum continuation: a tight-to-highs uptrend with buyers in passes; pumps and pullbacks do not', () => {
+test('momentum continuation (retired in CONFIG, code kept): rules still work when switched on', () => {
+  assert.equal(CONFIG.entry.momentum.enabled, false); // retired for the 4-strategy test
+  const savedMo = CONFIG.entry.momentum;
+  CONFIG.entry.momentum = { ...savedMo, enabled: true };
+  try {
   const h = makeHistory();
   // Near the 2h high (~1.27), climbing on the hour, buyers in
   const moM = { ...goodMarket(), priceNative: 1.25, h1: 3, m5: 0.8, buys5m: 40, sells5m: 20, volume5m: 3000 };
@@ -388,9 +392,10 @@ test('momentum continuation: a tight-to-highs uptrend with buyers in passes; pum
   assert.match(R.checkMomentum({ ...moM, buys5m: 10, sells5m: 20 }, h, CONFIG.entry, NOW).reason, /buys\/sells/);
   // Thin 5-min volume
   assert.match(R.checkMomentum({ ...moM, volume5m: 200 }, h, CONFIG.entry, NOW).reason, /5-min volume/);
+  } finally { CONFIG.entry.momentum = savedMo; }
 });
 
-test('scan prefers pullback over momentum when both could apply, and tags strategy on the trade', async () => {
+test('momentum is retired: a momentum-only setup gives no trade; the scan still runs', async () => {
   http._resetForTests();
   const store = require('../src/store');
   const { Desk } = require('../src/team');
@@ -425,11 +430,9 @@ test('scan prefers pullback over momentum when both could apply, and tags strate
   try {
     await desk.scanForEntries();
   } finally { globalThis.fetch = realFetch; }
-  assert.equal(state.openTrades.length, 1, JSON.stringify(state.decisions));
-  assert.equal(state.openTrades[0].strategy, 'momentum');
-  const csv = require('../src/stats').tradesToCsv([{ ...state.openTrades[0], closedAt: now, exitSol: 0.1, feesSol: 0.0002, pnlSol: 0, pnlPct: 0, exitReason: 'TIME_LIMIT' }]);
-  assert.match(csv, /strategy/);
-  assert.match(csv, /momentum/);
+  assert.equal(state.openTrades.length, 0, JSON.stringify(state.decisions));
+  assert.ok(!state.openTrades.some((t) => t.strategy === 'momentum'));
+  assert.equal(state.lastScan.signals.pullback, 0);
 });
 
 // ---------- on-curve / PDA ----------
@@ -628,7 +631,7 @@ test('TUNER steps honour floors and ceilings and never touch the cost cap, risk 
   }
   assert.equal(CONFIG.entry.minLiquidityUsd, 150000);
   assert.equal(CONFIG.entry.pullbackMinPct, 8);
-  assert.equal(CONFIG.entry.momentum.h1MaxPct, 8);
+  assert.ok(!knobs.some((k) => k.path.startsWith('momentum.'))); // momentum retired: no knobs
   assert.equal(CONFIG.cost.maxRoundTripPct, 0.8);
   restoreEntry(start);
   assert.equal(CONFIG.entry.minLiquidityUsd, start.minLiquidityUsd);
@@ -642,7 +645,7 @@ test('TUNER agent writes old → new in the team chat and reapplies overrides on
     const state = store.freshState();
     const beforeLiq = CONFIG.entry.minLiquidityUsd;
     const desk = new Desk(state);
-    desk.runTuner(NOW + 4 * 60 * MIN); // no buys at all → loosen
+    desk.runTuner(state.test.startedAt + 4 * 60 * MIN); // no buys in the 4 h since the test started → loosen
     assert.ok(state.chat.some((m) => m.from === 'TUNER' && /Loosened one step/.test(m.text) && /minLiquidityUsd/.test(m.text) && /→/.test(m.text)));
     assert.ok(CONFIG.entry.minLiquidityUsd < beforeLiq);
     assert.equal(state.tuner.overrides.minLiquidityUsd, CONFIG.entry.minLiquidityUsd);

@@ -1,0 +1,354 @@
+'use strict';
+// Offline tests for the 7-day, four-strategy test: flush rebound, big-coin range, fresh pools, the shared
+// wallet with per-strategy accounting, per-strategy loss pauses, signals and per-strategy TUNER limits.
+// No network calls: fetch is stubbed. PAPER ONLY.
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+process.env.STATE_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'smd-strat-')), 'state.json');
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { CONFIG } = require('../src/config');
+const S = require('../src/strategies');
+const http = require('../src/http');
+const store = require('../src/store');
+const tuner = require('../src/tuner');
+const { tradesToCsv, strategyResults } = require('../src/stats');
+
+const MIN = 60000;
+const NOW = Date.UTC(2026, 10, 29, 12, 0, 0);
+const F = CONFIG.strategies.flush; const RG = CONFIG.strategies.range; const FR = CONFIG.strategies.fresh;
+
+// ---------- FLUSH REBOUND ----------
+// 60 min: flat at 1.00, a dump to 0.85 (-15%) ending 10 min ago, now 0.865 (+1.8% off the low)
+function flushHistory() {
+  const h = [];
+  for (let i = 70; i >= 1; i--) {
+    let p = 1.0;
+    if (i <= 30 && i > 10) p = 1.0 - (30 - i) * 0.0075; // to 0.85
+    if (i <= 10) p = 0.85 + (10 - i) * 0.0015;
+    h.push([NOW - i * MIN, p]);
+  }
+  return h;
+}
+const flushMarket = () => ({ priceNative: 0.865, liquidityUsd: 300000, pairCreatedAt: NOW - 10 * 1440 * MIN,
+  volume1h: 120000, volume24h: 960000, buys5m: 60, sells5m: 40, m5: 0.8, h1: -13 });
+
+test('flush entry: a heavy-volume 15% dump with buyers back passes', () => {
+  const r = S.checkFlush(flushMarket(), flushHistory(), F, NOW);
+  assert.equal(r.pass, true, r.reason);
+  assert.ok(r.numbers.dropPct >= 14.9);
+  assert.equal(r.numbers.volumeMultiple, 3); // 120k vs 960k/24 = 40k
+  assert.ok(r.numbers.aboveLowPct >= 1);
+});
+
+test('flush entry: each rule is enforced (age, liquidity, drop, heavy volume, buys/sells, 1% off the low, not already rebounded)', () => {
+  const h = flushHistory(); const m = flushMarket();
+  assert.match(S.checkFlush({ ...m, pairCreatedAt: NOW - 1.5 * 1440 * MIN }, h, F, NOW).reason, /age/);
+  assert.match(S.checkFlush({ ...m, liquidityUsd: 90000 }, h, F, NOW).reason, /liquidity/);
+  const flat = h.map(([t, p]) => [t, p > 0.95 ? p : 0.95]);
+  assert.match(S.checkFlush({ ...m, priceNative: 0.96, h1: -4 }, flat, F, NOW).reason, /drop/);
+  assert.match(S.checkFlush({ ...m, volume1h: 70000 }, h, F, NOW).reason, /hourly average/); // 1.75x < 2x
+  assert.match(S.checkFlush({ ...m, buys5m: 40, sells5m: 40 }, h, F, NOW).reason, /buys\/sells/);
+  assert.match(S.checkFlush({ ...m, priceNative: 0.852 }, h, F, NOW).reason, /above the low/);
+  assert.match(S.checkFlush({ ...m, priceNative: 0.93 }, h, F, NOW).reason, /rebound already happened/);
+});
+
+test('flush exits: +5% take profit, -4% stop, out at 30 min if not up, 60-min cap', () => {
+  const t = (heldMin) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0 });
+  assert.equal(S.decideExitFlush(t(5), 5, F, NOW, 6).reason, 'TAKE_PROFIT');
+  assert.equal(S.decideExitFlush(t(5), -4, F, NOW, 6).reason, 'STOP_LOSS');
+  assert.equal(S.decideExitFlush(t(5), 1, F, NOW, 6).exit, false);
+  assert.equal(S.decideExitFlush(t(30), 0, F, NOW, 6).reason, 'NOT_UP');
+  assert.equal(S.decideExitFlush(t(30), -1, F, NOW, 6).reason, 'NOT_UP');
+  assert.equal(S.decideExitFlush(t(30), 0.5, F, NOW, 6).exit, false); // up at 30 min: keep
+  assert.equal(S.decideExitFlush(t(60), 2, F, NOW, 6).reason, 'TIME_LIMIT');
+  assert.equal(S.decideExitFlush({ openedAt: NOW, quoteFailures: 6 }, null, F, NOW, 6).reason, 'QUOTE_FAILED');
+});
+
+// ---------- BIG-COIN RANGE ----------
+// 24h range 1.00 - 1.10; price 1.012 (12% of the range); last 10 min: 1.008 -> 1.005 (prev candle), then 1.006 -> 1.012
+function rangeHistory() {
+  const h = [];
+  for (let i = 20; i >= 1; i--) {
+    let p = 1.01;
+    if (i <= 9 && i >= 5) p = 1.008 - (9 - i) * 0.00075; // prev candle ends ~1.005
+    if (i <= 4) p = 1.006 + (4 - i) * 0.0015;           // latest candle climbs
+    h.push([NOW - i * MIN, p]);
+  }
+  return h;
+}
+const rangeMarket = () => ({ priceNative: 1.012, liquidityUsd: 2500000, m5: 0.5 });
+const rng = { high: 1.10, low: 1.0 };
+
+test('range entry: bottom 20% of the 24h range with a green 5-min candle passes', () => {
+  const r = S.checkRange(rangeMarket(), rangeHistory(), rng, RG, NOW);
+  assert.equal(r.pass, true, r.reason);
+  assert.equal(r.numbers.rangePosPct, 12);
+  assert.ok(Math.abs(r.numbers.rangeMid - 1.05) < 1e-9);
+});
+
+test('range entry: liquidity, data, width, zone and candle rules are enforced', () => {
+  const h = rangeHistory(); const m = rangeMarket();
+  assert.match(S.checkRange({ ...m, liquidityUsd: 900000 }, h, rng, RG, NOW).reason, /liquidity/);
+  assert.match(S.checkRange(m, h, null, RG, NOW).reason, /no 24h range/);
+  assert.match(S.checkRange(m, h, { high: 1.02, low: 1.0 }, RG, NOW).reason, /wide/);
+  assert.match(S.checkRange({ ...m, priceNative: 1.03 }, h.map(([t, p]) => [t, p + 0.02]), rng, RG, NOW).reason, /bottom 20/);
+  const red = h.map(([t, p], i) => [t, i >= h.length - 4 ? 1.012 - (i - (h.length - 4)) * 0.001 : p]);
+  assert.match(S.checkRange({ ...m, priceNative: 1.008 }, red, rng, RG, NOW).reason, /candle|close/);
+  assert.match(S.checkRange({ ...m, m5: -0.2 }, h, rng, RG, NOW).reason, /m5/);
+  assert.deepEqual(S.rangeFromCandles([[1, 1, 1.2, 0.9, 1], [2, 1, 1.1, 0.95, 1]]), { high: 1.2, low: 0.9 });
+});
+
+test('range exits: +3% or the range middle (whichever first), -2.5% stop, 3-h cap', () => {
+  const t = (heldMin) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0, entry: { rangeMid: 1.05 } });
+  assert.equal(S.decideExitRange(t(5), 3, RG, NOW, 6, 1.02).reason, 'TAKE_PROFIT');
+  assert.equal(S.decideExitRange(t(5), 1.5, RG, NOW, 6, 1.051).reason, 'RANGE_MID');
+  assert.equal(S.decideExitRange(t(5), 1.5, RG, NOW, 6, 1.04).exit, false);
+  assert.equal(S.decideExitRange(t(5), -2.5, RG, NOW, 6, 1.0).reason, 'STOP_LOSS');
+  assert.equal(S.decideExitRange(t(180), 0.2, RG, NOW, 6, 1.02).reason, 'TIME_LIMIT');
+});
+
+// ---------- FRESH POOLS ----------
+const freshMarket = () => ({ priceNative: 0.000001, liquidityUsd: 45000, pairCreatedAt: NOW - 12 * MIN, buys1h: 140, sells1h: 80 });
+
+test('fresh entry: 5-30 min old, >= $30k, >= 150 trades, buys/sells >= 1.4', () => {
+  const r = S.checkFresh(freshMarket(), FR, NOW);
+  assert.equal(r.pass, true, r.reason);
+  assert.equal(r.numbers.txnsSinceCreation, 220);
+  const m = freshMarket();
+  assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 4 * MIN }, FR, NOW).reason, /< 5/);
+  assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 31 * MIN }, FR, NOW).reason, /> 30/);
+  assert.match(S.checkFresh({ ...m, liquidityUsd: 29000 }, FR, NOW).reason, /liquidity/);
+  assert.match(S.checkFresh({ ...m, buys1h: 89, sells1h: 60 }, FR, NOW).reason, /149 trades/);
+  assert.match(S.checkFresh({ ...m, buys1h: 130, sells1h: 100 }, FR, NOW).reason, /buys\/sells/);
+});
+
+test('fresh discovery: GeckoTerminal new pools are parsed and filtered (age, reserve, Solana base token)', () => {
+  const pool = (ageMin, reserve) => ({ attributes: { address: 'Pool1', name: 'NEW / SOL', pool_created_at: new Date(NOW - ageMin * MIN).toISOString(), reserve_in_usd: String(reserve) },
+    relationships: { base_token: { data: { id: 'solana_NewMint111' } }, quote_token: { data: { id: 'solana_So11111111111111111111111111111111111111112' } } } });
+  const f = S.freshFromGtPool(pool(3, 20000), NOW, FR);
+  assert.equal(f.mint, 'NewMint111'); assert.equal(f.symbol, 'NEW'); assert.equal(f.quote, 'So11111111111111111111111111111111111111112');
+  assert.equal(S.freshFromGtPool(pool(40, 20000), NOW, FR), null);
+  assert.equal(S.freshFromGtPool(pool(3, 5000), NOW, FR), null);
+});
+
+test('fresh exits: -10% stop, half sold at +15%, the rest trails 10 points off its peak, 45-min cap', () => {
+  const t = (heldMin, extra = {}) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0, sizeSol: 0.05, ...extra });
+  assert.equal(S.decideExitFresh(t(2), -10, null, FR, NOW, 6).reason, 'STOP_LOSS');
+  const half = S.decideExitFresh(t(2), 15, null, FR, NOW, 6);
+  assert.equal(half.partial, true); assert.equal(half.exit, false);
+  const after = t(10, { partials: [{ sol: 0.0287 }], legPeakPct: 30 });
+  assert.equal(S.decideExitFresh(after, 18, 21, FR, NOW, 6).exit, false);          // 9 points off the peak
+  assert.equal(S.decideExitFresh(after, 16, 20, FR, NOW, 6).reason, 'TRAIL_STOP'); // 10 points off
+  assert.equal(S.decideExitFresh(t(45), 3, null, FR, NOW, 6).reason, 'TIME_LIMIT');
+  // P&L with a partial: 3 network fees, both sell amounts
+  const pnl = S.tradePnl({ sizeSol: 0.05, realisedSol: 0.0287, partials: [{}] }, 0.03, 0.0001);
+  assert.ok(Math.abs(pnl.pnlSol - (0.0287 + 0.03 - 0.0003 - 0.05)) < 1e-12);
+  assert.deepEqual(S.splitRaw('1000001', 0.5), { part: '500000', rest: '500001' });
+});
+
+// ---------- Desk: one shared wallet, per-strategy accounting and pauses ----------
+function stubFetch(opts) {
+  const seen = [];
+  const f = async (url) => {
+    const u = String(url); seen.push(u);
+    if (u.includes('rugcheck')) return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })) }) };
+    if (u.includes('inputMint=So111')) {
+      const amt = Number(/amount=(\d+)/.exec(u)[1]);
+      return { status: 200, ok: true, json: async () => ({ outAmount: String(amt * 50), priceImpactPct: '0.001' }) };
+    }
+    const amt = Number(/amount=(\d+)/.exec(u)[1]);
+    return { status: 200, ok: true, json: async () => ({ outAmount: String(Math.floor(amt / 50 * opts.sellRatio())) }) };
+  };
+  return { f, seen };
+}
+const sig = (reason) => ({ pass: true, stage: 'signal', reason, numbers: { rangeMid: 1.05 } });
+
+async function withDesk(fn, sellRatio = () => 0.996) {
+  http._resetForTests();
+  CONFIG.cost.reQuoteDelayMs = 0;
+  const { Desk } = require('../src/team');
+  const state = store.freshState();
+  const desk = new Desk(state);
+  const { f, seen } = stubFetch({ sellRatio });
+  const real = globalThis.fetch; globalThis.fetch = f;
+  const add = (mint, extra = {}) => { state.watchlist[mint] = { mint, symbol: mint.slice(0, 4), lastSeen: Date.now(), sources: [] }; state.market[mint] = { mint, symbol: mint.slice(0, 4), priceNative: 1, liquidityUsd: 3e6, ...extra }; };
+  try { await fn({ desk, state, add, seen }); } finally { globalThis.fetch = real; }
+}
+
+test('wallet: the four strategies share ONE paper wallet; sizes, cost caps and results are per strategy', async () => {
+  await withDesk(async ({ desk, state, add, seen }) => {
+    assert.equal(state.test.id, CONFIG.test.id);
+    add('FreshMint1'); add('RangeMint1'); add('FlushMint1');
+    await desk.chiefConsider({ mint: 'FreshMint1', strategy: 'fresh', signal: sig('fresh ok') });
+    await desk.chiefConsider({ mint: 'FlushMint1', strategy: 'flush', signal: sig('flush ok') });
+    assert.equal(state.openTrades.length, 2, JSON.stringify(state.decisions));
+    const fresh = state.openTrades.find((t) => t.strategy === 'fresh');
+    assert.equal(fresh.sizeSol, 0.05);
+    assert.ok(seen.some((u) => u.includes('amount=50000000')), 'fresh buy quote is for 0.05 SOL');
+    assert.equal(state.openTrades.find((t) => t.strategy === 'flush').sizeSol, 0.1);
+    // range: same 0.4% round trip but range's own 0.5% cap passes; a 0.6% round trip fails range (cap 0.5%)
+    await withDesk(async (d2) => {
+      d2.add('RangeMint2');
+      await d2.desk.chiefConsider({ mint: 'RangeMint2', strategy: 'range', signal: sig('range ok') });
+      assert.equal(d2.state.openTrades.length, 0);
+      assert.match(d2.state.decisions[d2.state.decisions.length - 1].reason, /COST vetoed.*> 0.5%/);
+    }, () => 0.994);
+    // flush accepts 0.6% (cap 0.8%) – shown by the flush trade opened above at 0.4%; per-strategy results:
+    const st = desk.status();
+    assert.equal(st.wallet.startBalanceSol, 2);
+    assert.equal(st.strategies.fresh.openTrades, 1);
+    assert.equal(st.strategies.flush.openTrades, 1);
+    assert.equal(st.strategies.range.openTrades, 0);
+    assert.equal(st.strategies.fresh.sizeSol, 0.05);
+    assert.equal(st.strategies.range.maxRoundTripPct, 0.5);
+    assert.ok(['pullback', 'flush', 'range', 'fresh'].every((k) => st.strategies[k]));
+  });
+});
+
+test('wallet: shared max 3 open across strategies; a 3-loss streak pauses only that strategy', async () => {
+  await withDesk(async ({ desk, state, add }) => {
+    const now = Date.now();
+    // three flush losses -> flush paused 3 h, range keeps trading
+    for (let i = 0; i < 3; i++) {
+      const t = { id: `L${i}`, mint: `Old${i}`, symbol: 'OLD', strategy: 'flush', openedAt: now, sizeSol: 0.1, tokensRaw: '1', lastQuoteSol: 0.095, partials: [], realisedSol: 0, entry: {} };
+      state.openTrades.push(t);
+      desk.paperSell(t, { reason: 'STOP_LOSS', note: 'test' }, now);
+    }
+    assert.ok(state.strategyRisk.flush.cooldownUntil > now);
+    assert.equal(state.risk.cooldownUntil, 0); // no desk-wide pause
+    assert.ok(Math.abs(state.balanceSol - (2 - 3 * 0.0052)) < 1e-9); // one wallet
+    assert.ok(Math.abs(state.risk.dayPnlSol + 3 * 0.0052) < 1e-9);  // shared daily P&L
+    add('FlushMintX'); add('RangeMintA'); add('RangeMintB'); add('FreshMintC'); add('FreshMintD');
+    await desk.chiefConsider({ mint: 'FlushMintX', strategy: 'flush', signal: sig('flush ok') });
+    assert.match(state.decisions[state.decisions.length - 1].reason, /RISK vetoed: strategy loss-streak pause/);
+    await desk.chiefConsider({ mint: 'RangeMintA', strategy: 'range', signal: sig('range ok') });
+    await desk.chiefConsider({ mint: 'RangeMintB', strategy: 'range', signal: sig('range ok') });
+    await desk.chiefConsider({ mint: 'FreshMintC', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 3);
+    await desk.chiefConsider({ mint: 'FreshMintD', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 3);
+    assert.match(state.decisions[state.decisions.length - 1].reason, /3 trades open \(max 3\)/);
+    const st = desk.status();
+    assert.equal(st.strategies.flush.trades, 3);
+    assert.equal(st.strategies.flush.risk.paused, true);
+    assert.equal(st.strategies.range.risk.paused, false);
+    assert.equal(st.strategies.flush.buying.allowed, false);
+    assert.ok(Math.abs(st.strategies.flush.pnlSol + 0.0156) < 1e-9);
+    assert.equal(st.strategies.flush.winRatePct, 0);
+    assert.ok(Math.abs(st.strategies.flush.avgPctPerTrade + 5.2) < 1e-9);
+  });
+});
+
+test('fresh in the desk: half sold at +15% with its own quote, the rest trails and closes with 3 fees', async () => {
+  let ratio = 0.996;
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshMintP');
+    await desk.chiefConsider({ mint: 'FreshMintP', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 1);
+    ratio = 1.25; await desk.runMark(); // +24.6% -> partial
+    const t = state.openTrades[0];
+    assert.equal(t.partials.length, 1);
+    assert.equal(BigInt(t.tokensLeftRaw) * 2n, BigInt(t.tokensRaw));
+    ratio = 1.3; await desk.runMark();   // rest peaks
+    ratio = 1.15; await desk.runMark();  // rest falls 15 points -> TRAIL_STOP
+    assert.equal(state.openTrades.length, 0);
+    const c = state.closedTrades[state.closedTrades.length - 1];
+    assert.equal(c.exitReason, 'TRAIL_STOP');
+    assert.ok(Math.abs(c.feesSol - 0.0003) < 1e-12);
+    const expected = 0.025 * 1.25 + 0.025 * 1.15 - 0.0003 - 0.05;
+    assert.ok(Math.abs(c.pnlSol - expected) < 1e-6, `${c.pnlSol} vs ${expected}`);
+    const csv = tradesToCsv([c]).trim().split('\n');
+    assert.match(csv[0], /^coin,strategy,/); assert.match(csv[0], /,legacy,partial_sells,partial_sell_sol,/);
+    assert.match(csv[1], /^Fres,fresh,FreshMintP,/);
+  }, () => ratio);
+});
+
+test('test start: earlier trades are tagged legacy and left out of the per-strategy comparison; day X of 7', async () => {
+  const { Desk } = require('../src/team');
+  const state = store.freshState();
+  const old = { id: 'old', symbol: 'OLD', mint: 'M', strategy: 'momentum', openedAt: Date.now() - 86400000, closedAt: Date.now() - 86000000, sizeSol: 0.1, pnlSol: 0.01, pnlPct: 10, exitReason: 'TAKE_PROFIT' };
+  state.closedTrades.push(old);
+  const desk = new Desk(state);
+  assert.equal(old.legacy, true);
+  assert.ok(state.chat.some((m) => /7-day strategy test started/.test(m.text)));
+  const st = desk.status();
+  assert.equal(st.test.label, 'day 1 of 7'); assert.equal(st.test.complete, false); assert.equal(st.test.legacyTrades, 1);
+  assert.equal(st.strategies.pullback.trades, 0);
+  assert.equal(st.stats.allTime.trades, 1); // still in the history
+  assert.deepEqual(S.testDay({ startedAt: 1, days: 7 }, 7 * 86400000 + 2).complete, true);
+  assert.equal(S.testDay({ startedAt: 1, days: 7 }, 2.5 * 86400000).label, 'day 3 of 7');
+  // restart with the same test id does not restart the test
+  const startedAt = state.test.startedAt;
+  new Desk(state);
+  assert.equal(state.test.startedAt, startedAt);
+  const r = strategyResults([old], [], state.test, ['pullback'], () => true);
+  assert.equal(r.pullback.trades, 0);
+});
+
+test('signals: entry-rule passes are counted per strategy (scan passes + new episodes), with an hourly bucket', async () => {
+  await withDesk(async ({ desk, state }) => {
+    const now = Date.now();
+    const mintR = 'RangeSig1'; const mintF = 'FreshSig1';
+    state.watchlist[mintR] = { mint: mintR, symbol: 'RNG', lastSeen: now, sources: [] };
+    const h = []; for (let i = 20; i >= 1; i--) { let p = 1.01; if (i <= 9 && i >= 5) p = 1.008 - (9 - i) * 0.00075; if (i <= 4) p = 1.006 + (4 - i) * 0.0015; h.push([now - i * MIN, p]); }
+    state.history[mintR] = h;
+    state.market[mintR] = { mint: mintR, symbol: 'RNG', priceNative: 1.012, liquidityUsd: 2.5e6, m5: 0.5, volume24h: 5e6, pairCreatedAt: now - 30 * 86400000, pairAddress: 'P1' };
+    state.ranges[mintR] = { at: now, high: 1.10, low: 1.0 };
+    state.freshWatch[mintF] = { mint: mintF, poolCreatedAt: now - 12 * MIN };
+    state.market[mintF] = { mint: mintF, symbol: 'FRS', priceNative: 1e-6, liquidityUsd: 45000, pairCreatedAt: now - 12 * MIN, buys1h: 140, sells1h: 80 };
+    state.risk.dayPnlSol = -0.5; // shared daily stop: signals are still counted, no buys
+    await desk.scanForEntries();
+    await desk.scanForEntries();
+    assert.equal(state.signals.range.scanPasses, 2);
+    assert.equal(state.signals.range.episodes, 1);
+    assert.equal(state.signals.fresh.scanPasses, 2);
+    assert.equal(state.signals.flush.scanPasses, 0);
+    assert.equal(state.openTrades.length, 0);
+    const b = state.signalsHourly[state.signalsHourly.length - 1];
+    assert.equal(b.range.passes, 2); assert.equal(b.fresh.episodes, 1);
+    assert.equal(state.lastScan.signals.range, 1);
+    const st = desk.status();
+    assert.equal(st.strategies.range.signals.scanPasses, 2);
+    assert.equal(st.strategies.fresh.signals.episodes, 1);
+  });
+});
+
+test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, never touches size, cost caps or risk', async () => {
+  const { Desk } = require('../src/team');
+  const snapEntry = tuner.snapshot(CONFIG.entry, CONFIG.tuner.knobs);
+  const snaps = Object.fromEntries(Object.entries(CONFIG.tuner.strategyKnobs).map(([k, kn]) => [k, tuner.snapshot(CONFIG.strategies[k], kn)]));
+  try {
+    const state = store.freshState();
+    const desk = new Desk(state);
+    const t0 = state.test.startedAt;
+    desk.runTuner(t0 + 60 * MIN); // 1 h in: hold for everyone
+    assert.equal(CONFIG.strategies.flush.minDropPct, 12);
+    assert.ok(state.chat.some((m) => /\[flush\] No change/.test(m.text)));
+    for (let i = 0; i < 30; i++) desk.runTuner(t0 + (4 + i) * 60 * MIN);
+    assert.equal(CONFIG.strategies.flush.minDropPct, 10);
+    assert.equal(CONFIG.strategies.flush.heavyVolumeMultiple, 1.5);
+    assert.equal(CONFIG.strategies.range.bottomZonePct, 30);
+    assert.equal(CONFIG.strategies.range.minLiquidityUsd, 750000);
+    assert.equal(CONFIG.strategies.fresh.minTxns, 100);
+    assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 25000);
+    assert.equal(CONFIG.entry.minLiquidityUsd, 40000);
+    assert.equal(CONFIG.strategies.range.maxRoundTripPct, 0.5);
+    assert.equal(CONFIG.strategies.fresh.sizeSol, 0.05);
+    assert.equal(CONFIG.risk.maxOpenTrades, 3);
+    assert.ok(state.chat.some((m) => /\[range\] Loosened one step: .*bottomZonePct 20 → 22.5/.test(m.text)));
+    assert.equal(state.tuner.byStrategy.flush.overrides.minDropPct, 10);
+    // restart re-applies each strategy's overrides
+    const saved = JSON.parse(JSON.stringify(state.tuner));
+    for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
+    const s2 = store.freshState(); s2.tuner = saved; s2.test = state.test;
+    new Desk(s2);
+    assert.equal(CONFIG.strategies.flush.minDropPct, 10);
+    assert.equal(CONFIG.strategies.fresh.minTxns, 100);
+  } finally {
+    for (const [p, v] of Object.entries(snapEntry)) tuner.setPath(CONFIG.entry, p, v);
+    for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
+  }
+});
