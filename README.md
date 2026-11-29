@@ -1,6 +1,6 @@
-# solana-memecoin-desk — PAPER trading desk (live Solana data, 10-agent team)
+# solana-memecoin-desk — PAPER trading desk (live Solana data, 11-agent team)
 
-**What this is, in plain English:** a bot that watches real Solana memecoin markets all day and *pretends* to trade with a 2.0 SOL paper wallet. Prices, liquidity and trading costs all come from the live market (GeckoTerminal, DexScreener, RugCheck, Jupiter), so the paper results reflect what real trading would have cost. A team of 10 small "agents" each do one job. A **Chief** agent makes the final call on every buy, and any agent can veto. You watch it all on a web dashboard marked **PAPER**.
+**What this is, in plain English:** a bot that watches real Solana memecoin markets all day and *pretends* to trade with a 2.0 SOL paper wallet. Prices, liquidity and trading costs all come from the live market (GeckoTerminal, DexScreener, RugCheck, Solana RPC as a safety fallback, Jupiter), so the paper results reflect what real trading would have cost. A team of 11 small "agents" each do one job. A **Chief** agent makes the final call on every buy, and any agent can veto. You watch it all on a web dashboard marked **PAPER**.
 
 **What it can never do:** it has **no private key, no wallet, no transaction signing and no swap code**. The only Jupiter endpoint it calls is the *quote* endpoint (`GET /swap/v1/quote`), which says what a swap *would* return. It cannot move real money.
 
@@ -63,7 +63,7 @@ Environment variables (all optional):
 
 ---
 
-## The agent team (10 agents)
+## The agent team (11 agents)
 
 A buy needs an **approve** from every required agent: **TREND, BOUNCE, RISK, SAFETY and COST**. Any one of them can veto with a reason, and the Chief then has the final say. Agents report in the order cheapest-first. Once one vetoes, the Chief stops asking, so no API calls are wasted. Every report is a team-chat message with who, what, numbers and decision.
 
@@ -75,10 +75,11 @@ A buy needs an **approve** from every required agent: **TREND, BOUNCE, RISK, SAF
 | **TREND** (Trend Analyst) | Universe: liquidity $150k–$3M, age ≥ 3 days, 24-h volume ≥ $500k. Strong trend: h24 ≥ +15%, h6 ≥ 0%, and price above its price 3 h ago (from its own history). | Market data, price history | **Approve/veto** (required) |
 | **BOUNCE** (Pullback & Bounce Detector) | Pullback: price 8–20% below its 2-h high, h1 between −15% and −4%. Bounce: m5 ≥ +0.5%, 5-min buys ≥ 1.3× sells, 5-min volume ≥ $2,000, price ≥ 1.5% above its 15-min low. | Market data, price history | **Approve/veto** (required) |
 | **RISK** (Risk Manager) | Coin hygiene: not traded in the last 12 h, and no buys for 3 days after a stop loss on the coin. Account limits: max 3 open trades and 0.3 SOL in trades; daily loss stop at −0.2 SOL (UTC day); 3-hour pause after 3 losses in a row; balance under 1.5 SOL means stop buying and show **REVIEW NEEDED**. | Paper wallet, trade history | **Approve/veto** (required) |
-| **SAFETY** (Safety Officer) | RugCheck report: rejects if the mint or freeze authority isn't revoked, the token is flagged rugged, or the top 10 holders own more than 35% **without pools**. Holders that RugCheck's `knownAccounts` marks as AMM / pool / liquidity / exchange, or whose address (or owner) is a pool/LP address in `report.markets`, are not counted as holders; the next real holders fill the top 10. It logs both numbers, e.g. `top10 38% raw, 21% without pools`. A missing report is also a veto. Results are cached for 30 min. | RugCheck | **Approve/veto** (required) |
+| **SAFETY** (Safety Officer) | Tries **RugCheck first** and logs the error text if it fails (including HTTP 400 bodies). On failure it reads the same facts from Solana public RPC (`SOLANA_RPC_URL` or `https://api.mainnet-beta.solana.com`): mint and freeze authority from `getAccountInfo` (jsonParsed), and the top-10 share from `getTokenLargestAccounts` + `getTokenSupply`, not counting token accounts whose **owner** is off-curve (a PDA: pools, curves, lockers). Accounts with unknown owners are counted and kept in the share (conservative). Same limits: mint and freeze revoked, top 10 ≤ 35%. If both sources fail, it vetoes. The team chat says which source was used. Cached 30 min. | RugCheck, then Solana RPC | **Approve/veto** (required) |
 | **COST** (Cost Checker) | Gets a Jupiter quote for buying with 0.1 SOL, then a quote for selling those tokens straight back. Vetoes if the round trip loses more than 1.2%. | Jupiter quote API | **Approve/veto** (required) |
 | **EXECUTOR** (Paper Executor & Exit Monitor) | 5 s after the Chief approves, fetches a **second** Jupiter buy quote and books the paper buy on it (entry = tokens that second 0.1 SOL quote gives, plus a 0.0001 SOL fee). It logs the difference versus the first quote, and **cancels the buy** (and says why) if the second quote gives more than 1% fewer tokens or can't be fetched. Every 15 s it gets a **fresh** Jupiter sell quote for each open trade and computes after-cost P&L = (SOL from sell quote − fees − 0.1) / 0.1. It then applies the exits and books the paper sell. | Jupiter quote API, open trades | Can **cancel** an approved buy after the re-quote (price moved >1% against us). Decides exits strictly by the exit rules. |
 | **PERFORMANCE** (Performance Reviewer) | Once per UTC day (at the day rollover) reviews the closed trades and writes plain-English notes, with numbers, on which rules and exits helped or hurt (exit reasons, cost, pullback depth, trend strength, bounce strength, liquidity, dependence on the best trade). | Closed trades, veto counts | Neither. It **only suggests** and never changes the CONFIG. |
+| **TUNER** (Tuner) | Once an hour: if there was no paper buy in the last 3 hours, loosens entry knobs one step (pullback min, m5, buy/sell ratio, 5-min volume, momentum h1 range, universe liquidity and volume). If the last 10 closed trades average below 0% after costs, tightens one step (tightening wins if both apply). Hard floors: liquidity $40k, 24h volume $75k, pullback 3%, buy/sell 1.05. It **never** changes risk limits, safety, the 0.8% cost cap, trade size or paper mode. Changes live in `CONFIG.entry`, are saved in state, and are reapplied on restart so `/api/radar` and `/api/status` show the real numbers. Each change is a team-chat line with old → new. | Open/closed trades, `CONFIG.tuner` | Neither approve nor veto a buy. It only steps entry knobs within the published floors and ceilings. |
 
 **AI (optional, Chief only):** if `XAI_API_KEY` is set, the Chief sends the candidate's numbers to xAI after all the rules have approved. The AI can answer only ALLOW or BLOCK. There is a daily cap of 100 calls and a 15 s timeout. If the AI fails, is slow, gives an unreadable answer or hits the cap, the fixed rules decide. The AI can never force a buy, change the size or change the stops.
 
@@ -118,6 +119,7 @@ Rules change **only** by editing this file and restarting. The bot never changes
 | `schedule.marketEveryMs` | 60000 | Market Data + entry scan every 60 s |
 | `schedule.markEveryMs` | 15000 | Fresh sell quote per open trade every 15 s |
 | `schedule.reviewCheckEveryMs` | 60000 | UTC day-rollover check (daily review + reset) |
+| `schedule.tunerEveryMs` | 3600000 | TUNER review once an hour (plus a first look 15 s after start) |
 | `http.timeoutMs` | 10000 | Shared fetch helper timeout |
 | `http.retries` | 1 | Retry once on failure |
 | `http.retryDelayMs` | 1000 | Wait before the retry |
@@ -154,7 +156,8 @@ Rules change **only** by editing this file and restarting. The bot never changes
 | `safety.topHoldersCount` | 10 | How many holders are counted |
 | `safety.holderListLength` | 20 | Holders kept from the report so pools can be skipped |
 | `safety.excludeKnownTypes` | AMM, POOL, LIQUIDITY, EXCHANGE, CEX, DEX | `knownAccounts` types (substring match) not counted as holders |
-| `safety.cacheMinutes` | 30 | RugCheck cache |
+| `safety.cacheMinutes` | 30 | RugCheck / RPC safety cache |
+| `safety.rpcUrl` | `SOLANA_RPC_URL` or `https://api.mainnet-beta.solana.com` | Read-only Solana RPC used when RugCheck fails |
 | `cost.slippageBps` | 150 | Jupiter quote slippage |
 | `cost.maxRoundTripPct` | 1.2 | Max quote round-trip cost |
 | `cost.includeNetworkFeesInRoundTrip` | false | Gate on quotes only (fees are still charged on every trade) |
@@ -172,6 +175,11 @@ Rules change **only** by editing this file and restarting. The bot never changes
 | `ai.enabled` | true only if `XAI_API_KEY` is set | Chief AI second opinion (block-only) |
 | `ai.model` | `XAI_MODEL` or `grok-4-fast-non-reasoning` | xAI model |
 | `ai.dailyCallCap` / `timeoutMs` | 100 / 15000 | AI limits |
+| `tuner.enabled` | true | TUNER on/off |
+| `tuner.noBuyHours` | 3 | Loosen if no paper buy in this many hours |
+| `tuner.tightenAfterTrades` | 10 | Look at this many recent closed trades |
+| `tuner.tightenIfAvgPctBelow` | 0 | Tighten if their average after-cost % is below this |
+| `tuner.knobs` | see `src/config.js` | Step, min (floor) and max (ceiling) for each entry knob the TUNER may move |
 | `review.minBucketTrades` | 5 | Minimum trades per group before the reviewer suggests anything |
 | `team.chatKeep` / `chatShow` | 500 / 50 | Team-chat messages stored / shown |
 

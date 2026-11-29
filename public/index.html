@@ -273,7 +273,7 @@ const tidy = (t) => String(t ?? '').replace(/(-?\d+\.\d{3,})/g, (m) => String(Ma
 const hhmm = (iso) => new Date(iso).toISOString().slice(11, 19);
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const C = { cyan:'#00f0ff', pink:'#ff2bd6', lime:'#39ff88', yellow:'#f9f002', red:'#ff3b6b', violet:'#9d5cff', dim:'#8f88c0', faint:'#4e4878' };
-const AG_COL = { CHIEF:C.pink, SCOUT:C.cyan, MARKET:C.cyan, TREND:C.violet, BOUNCE:C.violet, RISK:C.yellow, SAFETY:C.yellow, COST:C.yellow, EXECUTOR:C.lime, PERFORMANCE:C.dim };
+const AG_COL = { CHIEF:C.pink, SCOUT:C.cyan, MARKET:C.cyan, TREND:C.violet, BOUNCE:C.violet, RISK:C.yellow, SAFETY:C.yellow, COST:C.yellow, EXECUTOR:C.lime, PERFORMANCE:C.dim, TUNER:C.yellow };
 const STAGE_COL = [C.faint, C.dim, C.violet, C.cyan, C.yellow, C.lime];
 const stageCol = (i) => STAGE_COL[i] === C.faint ? C.dim : STAGE_COL[i];
 const TAG_COL = { approve:C.lime, executed:C.lime, veto:C.red, error:C.red, suggest:C.yellow, report:C.dim, info:C.cyan };
@@ -344,7 +344,7 @@ function renderStatus(d) {
   }
 
   // crew
-  const order = ['CHIEF', 'SCOUT', 'MARKET', 'TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST', 'EXECUTOR', 'PERFORMANCE'];
+  const order = ['CHIEF', 'SCOUT', 'MARKET', 'TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST', 'EXECUTOR', 'PERFORMANCE', 'TUNER'];
   $('crew').innerHTML = d.agents.slice().sort((x, y) => order.indexOf(x.name) - order.indexOf(y.name)).map((g) => `
     <div class="ag ${g.name === 'CHIEF' ? 'chief' : ''}" title="${esc(g.job || '')}">
       <div class="nm"><span class="led st-${esc(g.status)}"></span><span style="color:${AG_COL[g.name] || C.cyan}">${esc(g.name)}</span></div>
