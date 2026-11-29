@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PAPER · solana-memecoin-desk</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#e6edf3; --dim:#8b949e; --green:#3fb950; --red:#f85149; --amber:#d29922; --blue:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { display:flex; align-items:center; gap:14px; padding:14px 20px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .paper { background:var(--amber); color:#000; font-weight:800; padding:4px 12px; border-radius:6px; letter-spacing:2px; }
+  h1 { font-size:18px; margin:0; }
+  .dim { color:var(--dim); } .pos { color:var(--green); } .neg { color:var(--red); }
+  main { padding:16px 20px; display:grid; gap:16px; grid-template-columns: repeat(12, 1fr); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .span12{grid-column:span 12}.span8{grid-column:span 8}.span6{grid-column:span 6}.span4{grid-column:span 4}
+  @media (max-width: 1000px){ .span8,.span6,.span4{grid-column:span 12} }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:1px; color:var(--dim); margin:0 0 10px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  .kpi .v { font-size:22px; font-weight:700; } .kpi .l { color:var(--dim); font-size:12px; }
+  .banner { grid-column:span 12; background:var(--red); color:#fff; font-weight:800; font-size:20px; text-align:center; padding:12px; border-radius:10px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--dim); font-weight:600; }
+  .agents { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:10px; }
+  .agent { border:1px solid var(--line); border-radius:8px; padding:10px; background:#0f141b; }
+  .agent .n { font-weight:700; } .agent .t { color:var(--dim); font-size:12px; }
+  .agent .m { font-size:12px; margin-top:6px; color:#c9d1d9; max-height:54px; overflow:hidden; }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; }
+  .s-idle{background:var(--green)} .s-working{background:var(--blue)} .s-error{background:var(--red)} .s-blocked{background:var(--amber)}
+  .chat { max-height:460px; overflow:auto; font-size:12.5px; }
+  .msg { padding:6px 0; border-bottom:1px dashed var(--line); }
+  .msg .who { font-weight:700; color:var(--blue); }
+  .tag { font-size:11px; padding:1px 6px; border-radius:4px; margin-left:6px; border:1px solid var(--line); }
+  .tag.approve,.tag.executed{color:var(--green);border-color:var(--green)} .tag.veto,.tag.error{color:var(--red);border-color:var(--red)} .tag.suggest{color:var(--amber);border-color:var(--amber)}
+  pre { white-space:pre-wrap; font-size:12px; color:#c9d1d9; max-height:300px; overflow:auto; }
+  a { color:var(--blue); }
+</style>
+</head>
+<body>
+<header>
+  <span class="paper">PAPER</span>
+  <h1>solana-memecoin-desk</h1>
+  <span class="dim">Pretend money on live Solana data · no keys, no wallet, Jupiter quotes only</span>
+  <span class="dim" style="margin-left:auto" id="updated">connecting…</span>
+</header>
+<main>
+  <div id="banner" class="banner" style="display:none">REVIEW NEEDED</div>
+
+  <section class="panel span12">
+    <h2>Paper wallet (started with <span id="start">2</span> SOL)</h2>
+    <div class="kpis" id="kpis"></div>
+  </section>
+
+  <section class="panel span12">
+    <h2>Open paper trades (live after-cost P&amp;L from fresh Jupiter sell quotes)</h2>
+    <div id="open"></div>
+  </section>
+
+  <section class="panel span12">
+    <h2>The team</h2>
+    <div class="agents" id="agents"></div>
+  </section>
+
+  <section class="panel span8">
+    <h2>Team chat (last 50)</h2>
+    <div class="chat" id="chat"></div>
+  </section>
+
+  <section class="panel span4">
+    <h2>Stats</h2>
+    <div id="stats"></div>
+    <p><a href="/api/trades.csv">Download all closed trades (CSV)</a></p>
+  </section>
+
+  <section class="panel span6">
+    <h2>Latest performance review (suggestions only)</h2>
+    <div id="review" class="dim">No review yet – it runs once per UTC day.</div>
+  </section>
+
+  <section class="panel span6">
+    <h2>Data sources</h2>
+    <div id="sources"></div>
+  </section>
+
+  <section class="panel span12">
+    <h2>Settings (CONFIG – change only by editing src/config.js)</h2>
+    <details><summary class="dim">show</summary><pre id="config"></pre></details>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;' }[c]));
+const cls = (v) => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
+const fmt = (v, d = 4) => v === null || v === undefined ? '–' : Number(v).toFixed(d);
+const ago = (iso) => { if (!iso) return 'never'; const s = Math.round((Date.now() - new Date(iso)) / 1000); return s < 90 ? s + ' s ago' : Math.round(s / 60) + ' min ago'; };
+
+function statsTable(label, s) {
+  const er = Object.entries(s.exitReasons).map(([k, v]) => `${k} ${v}`).join(' · ');
+  return `<table><tr><th colspan="2">${label}</th></tr>
+  <tr><td>Trades / wins</td><td>${s.trades} / ${s.wins}</td></tr>
+  <tr><td>Win rate</td><td>${s.winRatePct ?? '–'}%</td></tr>
+  <tr><td>Avg % per trade (after costs)</td><td class="${cls(s.avgPctPerTrade)}">${s.avgPctPerTrade ?? '–'}%</td></tr>
+  <tr><td>Avg % without best trade</td><td class="${cls(s.avgPctWithoutBest)}">${s.avgPctWithoutBest ?? '–'}%</td></tr>
+  <tr><td>Total SOL</td><td class="${cls(s.totalSol)}">${fmt(s.totalSol)}</td></tr>
+  <tr><td>Best</td><td>${s.bestTrade ? esc(s.bestTrade.coin) + ' ' + s.bestTrade.pnlPct + '%' : '–'}</td></tr>
+  <tr><td>Worst</td><td>${s.worstTrade ? esc(s.worstTrade.coin) + ' ' + s.worstTrade.pnlPct + '%' : '–'}</td></tr>
+  <tr><td colspan="2" class="dim">${er}</td></tr></table>`;
+}
+
+async function tick() {
+  let d;
+  try { d = await (await fetch('/api/status', { cache: 'no-store' })).json(); }
+  catch (e) { $('updated').textContent = 'connection lost – retrying'; return; }
+  $('updated').textContent = 'updated ' + new Date(d.now).toLocaleTimeString();
+  $('banner').style.display = d.reviewNeeded ? 'block' : 'none';
+  $('start').textContent = d.wallet.startBalanceSol;
+  const w = d.wallet;
+  const k = [
+    ['Paper balance (closed trades)', fmt(w.balanceSol) + ' SOL', ''],
+    ['Equity incl. open trades', fmt(w.equitySol) + ' SOL', ''],
+    ['Total P&L', fmt(w.totalPnlSol) + ' SOL', cls(w.totalPnlSol)],
+    ["Today's closed P&L (UTC)", fmt(d.risk.dayPnlSol) + ' SOL', cls(d.risk.dayPnlSol)],
+    ['Open trades', d.openTrades.length + ' / ' + d.config.risk.maxOpenTrades, ''],
+    ['Watch list', d.watchlistSize + ' coins', ''],
+    ['Buying', d.buying.allowed ? 'allowed' : 'paused', d.buying.allowed ? 'pos' : 'neg'],
+    ['Last market scan', ago(d.lastScan.market), ''],
+    ['Last discovery', ago(d.lastScan.discovery), '']
+  ];
+  $('kpis').innerHTML = k.map(([l, v, c]) => `<div class="kpi"><div class="v ${c}">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join('')
+    + (d.buying.allowed ? '' : `<div class="kpi"><div class="l">Why paused</div><div>${esc(d.buying.reason)}</div></div>`);
+
+  $('open').innerHTML = d.openTrades.length ? `<table><tr><th>Coin</th><th>Held</th><th>Live sell quote</th><th>P&amp;L SOL</th><th>P&amp;L %</th><th>Peak %</th><th>Round-trip cost %</th><th>Quote fails</th></tr>` +
+    d.openTrades.map((t) => `<tr><td title="${esc(t.mint)}">${esc(t.coin)}</td><td>${t.minutesHeld} min</td><td>${fmt(t.liveSellQuoteSol)}</td><td class="${cls(t.pnlSol)}">${fmt(t.pnlSol)}</td><td class="${cls(t.pnlPct)}">${t.pnlPct}%</td><td>${t.peakPnlPct}%</td><td>${t.roundTripCostPct}%</td><td>${t.quoteFailures}</td></tr>`).join('') + '</table>'
+    : '<span class="dim">No open paper trades.</span>';
+
+  $('agents').innerHTML = d.agents.map((a) => `<div class="agent"><div class="n"><span class="dot s-${esc(a.status)}"></span>${esc(a.name)}</div>
+    <div class="t">${esc(a.title)} · ${esc(a.status)} · last run ${ago(a.lastRunAt)}</div>
+    <div class="t">runs ${a.runs} · approvals ${a.approvals} · vetoes ${a.vetoes} · errors ${a.errors}</div>
+    <div class="m">${esc(a.lastMessage || '')}</div></div>`).join('');
+
+  $('chat').innerHTML = d.teamChat.map((m) => `<div class="msg"><span class="dim">${new Date(m.ts).toLocaleTimeString()}</span>
+    <span class="who">${esc(m.from)}</span>${m.to ? ' → ' + esc(m.to) : ''}${m.decision ? `<span class="tag ${esc(m.decision)}">${esc(m.decision)}</span>` : ''}
+    <div>${esc(m.text)}</div>${m.numbers ? `<div class="dim">${esc(JSON.stringify(m.numbers))}</div>` : ''}</div>`).join('');
+
+  $('stats').innerHTML = statsTable('Today (UTC)', d.stats.today) + '<br>' + statsTable('All time', d.stats.allTime);
+
+  if (d.latestReview) {
+    const r = d.latestReview;
+    $('review').innerHTML = `<div class="dim">${esc(r.label)} · ${esc(r.at)}</div><ul>${r.summary.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>
+      <b>Suggestions</b><ul>${r.suggestions.map((s) => `<li>${esc(s)}</li>`).join('')}</ul><div class="dim">${esc(r.note)}</div>`;
+  }
+  $('sources').innerHTML = '<table><tr><th>Host</th><th>OK</th><th>Failed</th><th>Last OK</th><th>Last error</th></tr>' +
+    Object.entries(d.sources).map(([h, s]) => `<tr><td>${esc(h)}</td><td>${s.okCalls}</td><td>${s.failedCalls}</td><td>${ago(s.lastOkAt)}</td><td class="${s.backingOff ? 'neg' : 'dim'}" style="white-space:normal">${esc(s.lastError || '')}${s.backingOff ? ' (backing off)' : ''}</td></tr>`).join('') + '</table>' +
+    `<p class="dim">AI (Chief, block-only): ${d.ai.enabled ? 'on · ' + d.ai.callsToday + '/' + d.ai.dailyCap + ' calls today' : 'off (no XAI_API_KEY)'}</p>`;
+  $('config').textContent = JSON.stringify(d.config, null, 2);
+}
+tick();
+setInterval(tick, 3000);
+</script>
+</body>
+</html>
