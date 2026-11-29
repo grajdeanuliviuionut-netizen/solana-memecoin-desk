@@ -1,0 +1,614 @@
+'use strict';
+/**
+ * The agent team. Ten agents, each with one job, talking through the team chat.
+ * PAPER ONLY: no keys, no wallet, no signing, no swap execution. Jupiter is used
+ * only for QUOTES (GET /swap/v1/quote), which is how real costs are measured.
+ */
+const { CONFIG, SOL_MINT } = require('./config');
+const { fetchJson, sourceStatus } = require('./http');
+const store = require('./store');
+const R = require('./rules');
+const { computeStats, performanceReview } = require('./stats');
+const { chiefSecondOpinion } = require('./ai');
+
+const MIN = 60 * 1000;
+
+const ROSTER = {
+  CHIEF:       { title: 'Chief', job: 'Receives every report, has the final say on each buy (only if every required agent approved). Optional AI second opinion that can only block.' },
+  SCOUT:       { title: 'Scout (discovery)', job: 'Every 10 min pulls GeckoTerminal trending + top-volume pools, keeps a watch list of up to 200 base-token mints, drops coins unseen for 6 h.' },
+  MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
+  TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the strong-trend rules (h24, h6, above price 3 h ago).' },
+  BOUNCE:      { title: 'Pullback & Bounce Detector', job: 'For uptrending coins: is price 8-20% under its 2-h high with h1 -15..-4%, and are buyers back (m5, buy/sell ratio, 5-min volume, off the 15-min low)?' },
+  RISK:        { title: 'Risk Manager', job: 'Coin hygiene (12 h re-trade, 3 d after stop loss) and account limits (max open, SOL in trades, daily loss, loss-streak pause, REVIEW NEEDED balance).' },
+  SAFETY:      { title: 'Safety Officer', job: 'RugCheck report: mint & freeze authority revoked, not rugged, top-10 holders <= 35%.' },
+  COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for 0.1 SOL then sell quote for those tokens; vetoes if the round trip costs > 1.2%.' },
+  EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks every open trade every 15 s with a fresh Jupiter sell quote, applies after-cost exits, books paper sells.' },
+  PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG.' }
+};
+const REQUIRED_FOR_BUY = ['TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST'];
+
+class Desk {
+  constructor(state) {
+    this.state = state;
+    this.startedAt = Date.now();
+    this.running = { discovery: false, market: false, mark: false, buy: false };
+    for (const [name, info] of Object.entries(ROSTER)) {
+      const prev = state.agents[name] || {};
+      state.agents[name] = {
+        name, title: info.title, job: info.job,
+        status: 'idle',
+        lastRunAt: prev.lastRunAt || null,
+        lastMessage: prev.lastMessage || null,
+        runs: prev.runs || 0, approvals: prev.approvals || 0, vetoes: prev.vetoes || 0, errors: prev.errors || 0,
+        lastError: prev.lastError || null
+      };
+    }
+  }
+
+  // ---------- plumbing ----------
+  save() { store.save(this.state); }
+
+  say(from, text, numbers = null, decision = null, to = null) {
+    const s = this.state;
+    s.seq = (s.seq || 0) + 1;
+    const msg = { id: s.seq, ts: new Date().toISOString(), from, to, text, numbers, decision };
+    s.chat.push(msg);
+    if (s.chat.length > CONFIG.team.chatKeep) s.chat.splice(0, s.chat.length - CONFIG.team.chatKeep);
+    const a = s.agents[from];
+    if (a) a.lastMessage = text;
+    console.log(`[${msg.ts}] ${from}${to ? ' -> ' + to : ''}: ${text}${decision ? ' [' + decision + ']' : ''}`);
+    return msg;
+  }
+
+  agent(name, patch) {
+    const a = this.state.agents[name];
+    Object.assign(a, patch);
+    return a;
+  }
+
+  agentError(name, err) {
+    const a = this.state.agents[name];
+    a.errors++; a.lastError = `${new Date().toISOString()} ${err}`; a.status = 'error';
+  }
+
+  rollDay(now = Date.now()) {
+    const s = this.state;
+    const today = store.utcDay(now);
+    if (s.risk.day === today) return false;
+    const prevDay = s.risk.day;
+    const dayTrades = s.closedTrades.filter((t) => store.utcDay(t.closedAt) === prevDay);
+    this.runPerformanceReview(dayTrades, `Day ${prevDay} (UTC)`);
+    s.risk.day = today;
+    s.risk.dayPnlSol = 0;
+    this.say('RISK', `New UTC day ${today}: daily P&L reset to 0.`, { day: today }, 'info');
+    this.save();
+    return true;
+  }
+
+  riskSnapshot() {
+    const s = this.state;
+    return { balanceSol: s.balanceSol, openTrades: s.openTrades, dayPnlSol: s.risk.dayPnlSol, cooldownUntil: s.risk.cooldownUntil };
+  }
+
+  // ---------- SCOUT ----------
+  async runDiscovery() {
+    if (this.running.discovery) return;
+    this.running.discovery = true;
+    const s = this.state; const cfg = CONFIG.discovery;
+    this.agent('SCOUT', { status: 'working', lastRunAt: new Date().toISOString() });
+    try {
+      const urls = [cfg.trendingUrl];
+      for (let p = 1; p <= cfg.poolsPages; p++) urls.push(cfg.poolsUrl.replace('{page}', p));
+      const skipMints = new Set(cfg.skipMints);
+      const skipRe = new RegExp(cfg.skipSymbolPattern, 'i');
+      const now = Date.now();
+      let fetched = 0; let failed = 0; let seen = 0; let added = 0; let skipped = 0;
+      for (const url of urls) {
+        const res = await fetchJson(url, { waitOnBackoff: true }); // helper enforces the 2.5 s GeckoTerminal gap and the 60 s 429 back-off
+        if (!res.ok || !res.data || !Array.isArray(res.data.data)) { failed++; this.say('SCOUT', `GeckoTerminal call failed: ${res.error || 'bad payload'}`, { url: url.replace('https://api.geckoterminal.com/api/v2', '') }, 'error'); continue; }
+        fetched++;
+        for (const pool of res.data.data) {
+          const baseId = pool.relationships && pool.relationships.base_token && pool.relationships.base_token.data && pool.relationships.base_token.data.id;
+          if (!baseId || !baseId.startsWith('solana_')) continue;
+          const mint = baseId.slice('solana_'.length);
+          const name = (pool.attributes && pool.attributes.name) || '';
+          const symbol = name.split(' / ')[0].trim();
+          if (skipMints.has(mint) || skipRe.test(symbol)) { skipped++; continue; }
+          seen++;
+          const w = s.watchlist[mint];
+          if (w) { w.lastSeen = now; if (!w.sources.includes(url.includes('trending') ? 'trending' : 'top-volume')) w.sources.push(url.includes('trending') ? 'trending' : 'top-volume'); }
+          else { s.watchlist[mint] = { mint, symbol, name, geckoPool: pool.attributes && pool.attributes.address, firstSeen: now, lastSeen: now, sources: [url.includes('trending') ? 'trending' : 'top-volume'] }; added++; }
+        }
+      }
+      // expire + cap
+      let dropped = 0;
+      for (const [mint, w] of Object.entries(s.watchlist)) {
+        if (now - w.lastSeen > cfg.dropAfterMs && !s.openTrades.some((t) => t.mint === mint)) {
+          delete s.watchlist[mint]; delete s.market[mint]; delete s.history[mint]; dropped++;
+        }
+      }
+      const all = Object.values(s.watchlist).sort((a, b) => b.lastSeen - a.lastSeen || a.mint.localeCompare(b.mint));
+      if (all.length > cfg.maxWatchlist) {
+        for (const w of all.slice(cfg.maxWatchlist)) {
+          if (s.openTrades.some((t) => t.mint === w.mint)) continue;
+          delete s.watchlist[w.mint]; delete s.market[w.mint]; delete s.history[w.mint]; dropped++;
+        }
+      }
+      s.lastDiscoveryAt = new Date().toISOString();
+      const size = Object.keys(s.watchlist).length;
+      this.agent('SCOUT', { status: failed === urls.length ? 'error' : 'idle', runs: s.agents.SCOUT.runs + 1 });
+      if (failed === urls.length) this.agentError('SCOUT', 'all GeckoTerminal calls failed');
+      this.say('SCOUT', `Discovery done: ${fetched}/${urls.length} GeckoTerminal calls ok, ${seen} pools seen, ${added} new coins, ${dropped} dropped, ${skipped} SOL/stable/LST skipped. Watch list: ${size}.`,
+        { calls: urls.length, ok: fetched, failed, added, dropped, watchlist: size }, 'report', 'CHIEF');
+      this.save();
+    } catch (e) {
+      this.agentError('SCOUT', e.message);
+      this.say('SCOUT', `Discovery crashed safely: ${e.message}`, null, 'error');
+    } finally {
+      this.running.discovery = false;
+    }
+  }
+
+  // ---------- MARKET ----------
+  async runMarket() {
+    if (this.running.market) return;
+    this.running.market = true;
+    const s = this.state; const cfg = CONFIG.market;
+    this.agent('MARKET', { status: 'working', lastRunAt: new Date().toISOString() });
+    try {
+      this.rollDay();
+      const mints = Object.keys(s.watchlist);
+      for (const t of s.openTrades) if (!mints.includes(t.mint)) mints.push(t.mint);
+      let updated = 0; let noSolPair = 0; let failedCalls = 0; let calls = 0;
+      for (let i = 0; i < mints.length; i += cfg.batchSize) {
+        const batch = mints.slice(i, i + cfg.batchSize);
+        calls++;
+        const res = await fetchJson(cfg.dexscreenerUrl.replace('{mints}', batch.join(',')));
+        if (!res.ok || !Array.isArray(res.data)) { failedCalls++; continue; }
+        const best = {};
+        for (const p of res.data) {
+          if (!p || !p.baseToken || !p.quoteToken) continue;
+          if (p.quoteToken.address !== SOL_MINT) continue;
+          const mint = p.baseToken.address;
+          if (!batch.includes(mint)) continue;
+          const liq = (p.liquidity && Number(p.liquidity.usd)) || 0;
+          if (!best[mint] || liq > best[mint].liq) best[mint] = { liq, p };
+        }
+        const now = Date.now();
+        for (const mint of batch) {
+          if (!best[mint]) { noSolPair++; if (s.market[mint]) s.market[mint].stale = true; continue; }
+          const p = best[mint].p;
+          const n = (x) => (x === undefined || x === null || x === '' ? null : Number(x));
+          const snap = {
+            mint, symbol: p.baseToken.symbol, name: p.baseToken.name, pairAddress: p.pairAddress, dexId: p.dexId,
+            priceNative: n(p.priceNative), priceUsd: n(p.priceUsd),
+            liquidityUsd: n(p.liquidity && p.liquidity.usd),
+            volume5m: n(p.volume && p.volume.m5), volume1h: n(p.volume && p.volume.h1), volume24h: n(p.volume && p.volume.h24),
+            buys5m: n(p.txns && p.txns.m5 && p.txns.m5.buys), sells5m: n(p.txns && p.txns.m5 && p.txns.m5.sells),
+            buys1h: n(p.txns && p.txns.h1 && p.txns.h1.buys), sells1h: n(p.txns && p.txns.h1 && p.txns.h1.sells),
+            m5: n(p.priceChange && p.priceChange.m5), h1: n(p.priceChange && p.priceChange.h1),
+            h6: n(p.priceChange && p.priceChange.h6), h24: n(p.priceChange && p.priceChange.h24),
+            pairCreatedAt: n(p.pairCreatedAt), updatedAt: now, stale: false
+          };
+          s.market[mint] = snap;
+          if (s.watchlist[mint] && snap.symbol) s.watchlist[mint].symbol = snap.symbol;
+          if (Number.isFinite(snap.priceNative) && snap.priceNative > 0) {
+            const h = s.history[mint] || (s.history[mint] = []);
+            const last = h[h.length - 1];
+            if (!last || now - last[0] >= cfg.minSampleGapMs) h.push([now, snap.priceNative]);
+            while (h.length && h[0][0] < now - cfg.historyKeepMs) h.shift();
+          }
+          updated++;
+        }
+      }
+      s.lastMarketAt = new Date().toISOString();
+      const ok = failedCalls < calls || calls === 0;
+      this.agent('MARKET', { status: ok ? 'idle' : 'error', runs: s.agents.MARKET.runs + 1 });
+      if (!ok) this.agentError('MARKET', 'all DexScreener calls failed');
+      this.say('MARKET', `Snapshot: ${updated}/${mints.length} coins updated from ${calls} DexScreener calls (${failedCalls} failed), ${noSolPair} without a SOL pair.`,
+        { coins: mints.length, updated, calls, failedCalls, noSolPair }, 'report', 'CHIEF');
+      this.save();
+      await this.backfillHistory();
+      await this.scanForEntries();
+    } catch (e) {
+      this.agentError('MARKET', e.message);
+      this.say('MARKET', `Market tick crashed safely: ${e.message}`, null, 'error');
+    } finally {
+      this.running.market = false;
+    }
+  }
+
+  // Optional history backfill from GeckoTerminal 1-min candles (priced in SOL) for promising coins.
+  async backfillHistory() {
+    const bf = CONFIG.historyBackfill; const s = this.state;
+    if (!bf.enabled) return;
+    const now = Date.now();
+    const need = [];
+    for (const [mint, m] of Object.entries(s.market)) {
+      if (!m || m.stale || !m.pairAddress) continue;
+      const u = R.checkUniverse(m, CONFIG.entry, now);
+      if (!u.pass || !(m.h24 >= CONFIG.entry.minH24Pct) || !(m.h6 >= CONFIG.entry.minH6Pct)) continue;
+      if (R.coverageMin(s.history[mint], now, (CONFIG.entry.trendLookbackMin + 5) * MIN) >= CONFIG.entry.trendLookbackMin - CONFIG.entry.lookbackToleranceMin) continue;
+      const w = s.watchlist[mint];
+      if (w && w.backfillTriedAt && now - w.backfillTriedAt < 30 * MIN) continue;
+      need.push(mint);
+    }
+    need.sort();
+    let done = 0;
+    for (const mint of need.slice(0, bf.maxPerTick)) {
+      const m = s.market[mint];
+      if (s.watchlist[mint]) s.watchlist[mint].backfillTriedAt = now;
+      const res = await fetchJson(bf.url.replace('{pool}', m.pairAddress).replace('{mint}', mint));
+      const list = res.ok && res.data && res.data.data && res.data.data.attributes && res.data.data.attributes.ohlcv_list;
+      if (!Array.isArray(list)) continue;
+      const h = s.history[mint] || (s.history[mint] = []);
+      const oldestOwn = h.length ? h[0][0] : Infinity;
+      const add = list.map((c) => [(Number(c[0]) + 60) * 1000, Number(c[4])])
+        .filter(([ts, p]) => ts < oldestOwn - 30 * 1000 && ts >= Date.now() - CONFIG.market.historyKeepMs && Number.isFinite(p) && p > 0)
+        .sort((a, b) => a[0] - b[0]);
+      s.history[mint] = add.concat(h);
+      done++;
+    }
+    if (done) {
+      this.say('MARKET', `Backfilled 3-h price history for ${done} uptrending coin(s) from GeckoTerminal 1-min candles (SOL-priced).`, { coins: done, waiting: Math.max(0, need.length - done) }, 'report');
+      this.save();
+    }
+  }
+
+  // ---------- TREND + BOUNCE scan, then CHIEF considers each candidate ----------
+  async scanForEntries() {
+    const s = this.state; const now = Date.now();
+    this.agent('TREND', { status: 'working', lastRunAt: new Date().toISOString() });
+    const universe = []; const trending = []; const trendVetoReasons = {};
+    for (const [mint, m] of Object.entries(s.market)) {
+      if (!s.watchlist[mint] || !m || m.stale) continue;
+      const u = R.checkUniverse(m, CONFIG.entry, now);
+      if (!u.pass) { const k = u.reason.split(' ')[0]; trendVetoReasons[k] = (trendVetoReasons[k] || 0) + 1; continue; }
+      universe.push(mint);
+      const t = R.checkTrend(m, s.history[mint], CONFIG.entry, now);
+      if (!t.pass) { const k = t.reason.startsWith('no price sample') ? 'no-3h-history' : t.reason.split(' ')[0]; trendVetoReasons[k] = (trendVetoReasons[k] || 0) + 1; continue; }
+      trending.push({ mint, universe: u, trend: t });
+    }
+    this.agent('TREND', { status: 'idle', runs: s.agents.TREND.runs + 1 });
+    const names = trending.slice(0, 6).map((x) => s.market[x.mint].symbol).join(', ');
+    this.say('TREND', `${universe.length} coins in the universe, ${trending.length} in a strong uptrend${names ? ' (' + names + (trending.length > 6 ? ', …' : '') + ')' : ''}.`,
+      { universe: universe.length, uptrend: trending.length, rejectedBy: trendVetoReasons }, 'report', 'CHIEF');
+
+    this.agent('BOUNCE', { status: 'working', lastRunAt: new Date().toISOString() });
+    const candidates = []; let inPullback = 0; const bounceVeto = {};
+    for (const c of trending) {
+      const m = s.market[c.mint];
+      const pb = R.checkPullback(m, s.history[c.mint], CONFIG.entry, now);
+      if (!pb.pass) { const k = pb.reason.split(' ')[0]; bounceVeto[k] = (bounceVeto[k] || 0) + 1; continue; }
+      inPullback++;
+      const bo = R.checkBounce(m, s.history[c.mint], CONFIG.entry, now);
+      if (!bo.pass) { const k = 'no-bounce:' + bo.reason.split(' ')[0]; bounceVeto[k] = (bounceVeto[k] || 0) + 1; continue; }
+      candidates.push(Object.assign(c, { pullback: pb, bounce: bo }));
+    }
+    this.agent('BOUNCE', { status: 'idle', runs: s.agents.BOUNCE.runs + 1 });
+    this.say('BOUNCE', `${inPullback} uptrending coin(s) in an 8-20% pullback, ${candidates.length} showing a bounce.`, { inPullback, bouncing: candidates.length, rejectedBy: bounceVeto }, 'report', 'CHIEF');
+    this.save();
+
+    // deterministic order: deepest liquidity first
+    candidates.sort((a, b) => (s.market[b.mint].liquidityUsd || 0) - (s.market[a.mint].liquidityUsd || 0));
+    const pass = { RISK: 0, SAFETY: 0, COST: 0, CHIEF: 0 }; const before = s.closedTrades.length + s.openTrades.length;
+    this.scanPass = pass;
+    for (const c of candidates) {
+      await this.chiefConsider(c);
+    }
+    this.scanPass = null;
+    // ONE log line per scan
+    const watched = Object.keys(s.watchlist).length;
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} universe=${universe.length} TREND_pass=${trending.length} BOUNCE_pass=${candidates.length} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL`);
+  }
+
+  async chiefConsider(c) {
+    if (this.running.buy) return;
+    this.running.buy = true;
+    const s = this.state; const m = s.market[c.mint]; const sym = m.symbol || c.mint.slice(0, 6);
+    const reports = [];
+    const add = (agent, res, extra = {}) => {
+      const r = { agent, decision: res.pass ? 'approve' : 'veto', reason: res.reason, numbers: Object.assign({}, res.numbers, extra) };
+      reports.push(r);
+      const a = s.agents[agent];
+      if (r.decision === 'approve') { a.approvals++; if (this.scanPass && this.scanPass[agent] !== undefined) this.scanPass[agent]++; } else a.vetoes++;
+      this.say(agent, `${sym}: ${res.reason}`, r.numbers, r.decision, 'CHIEF');
+      return r.decision === 'approve';
+    };
+    try {
+      this.agent('CHIEF', { status: 'working', lastRunAt: new Date().toISOString() });
+      this.say('CHIEF', `Candidate ${sym} (${c.mint.slice(0, 6)}…) passed trend + bounce scans. Collecting reports.`, { mint: c.mint, price: m.priceNative, liquidityUsd: m.liquidityUsd }, 'info');
+      let ok = add('TREND', { pass: true, reason: `${c.universe.reason}; ${c.trend.reason}`, numbers: Object.assign({}, c.universe.numbers, c.trend.numbers) });
+      ok = ok && add('BOUNCE', { pass: true, reason: `${c.pullback.reason}; ${c.bounce.reason}`, numbers: Object.assign({}, c.pullback.numbers, c.bounce.numbers) });
+
+      // RISK
+      this.agent('RISK', { status: 'working', lastRunAt: new Date().toISOString() });
+      const now = Date.now();
+      const hyg = R.checkHygiene(c.mint, s.coinMemory, s.openTrades, CONFIG.entry, now);
+      const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, now);
+      this.agent('RISK', { status: 'idle', runs: s.agents.RISK.runs + 1 });
+      ok = ok && add('RISK', hyg.pass && lim.pass ? { pass: true, reason: 'hygiene ok, account limits ok', numbers: lim.numbers } : (hyg.pass ? lim : hyg));
+
+      // SAFETY
+      let safety = null;
+      if (ok) {
+        this.agent('SAFETY', { status: 'working', lastRunAt: new Date().toISOString() });
+        const cached = s.rugcheckCache[c.mint];
+        let report = null;
+        if (cached && Date.now() - cached.at < CONFIG.safety.cacheMinutes * MIN) report = cached.report;
+        else {
+          const res = await fetchJson(CONFIG.safety.rugcheckUrl.replace('{mint}', c.mint));
+          if (res.ok && res.data) {
+            report = R.slimRugcheckReport(res.data, CONFIG.safety);
+            s.rugcheckCache[c.mint] = { at: Date.now(), report };
+          } else this.agentError('SAFETY', `RugCheck: ${res.error}`);
+        }
+        safety = R.checkSafety(report, CONFIG.safety);
+        this.agent('SAFETY', { status: s.agents.SAFETY.status === 'error' && !report ? 'error' : 'idle', runs: s.agents.SAFETY.runs + 1 });
+        ok = add('SAFETY', safety);
+      }
+
+      // COST
+      let cost = null; let buyQuote = null; let sellOutLamports = null;
+      if (ok) {
+        this.agent('COST', { status: 'working', lastRunAt: new Date().toISOString() });
+        const lamports = Math.round(CONFIG.paper.tradeSizeSol * 1e9);
+        const q = (inM, outM, amt) => CONFIG.cost.quoteUrl.replace('{in}', inM).replace('{out}', outM).replace('{amount}', amt).replace('{slippage}', CONFIG.cost.slippageBps);
+        const b = await fetchJson(q(SOL_MINT, c.mint, lamports));
+        if (b.ok && b.data && b.data.outAmount) {
+          buyQuote = b.data;
+          const sq = await fetchJson(q(c.mint, SOL_MINT, b.data.outAmount));
+          if (sq.ok && sq.data && sq.data.outAmount) sellOutLamports = Number(sq.data.outAmount);
+          else this.agentError('COST', `Jupiter sell quote: ${sq.error || 'no outAmount'}`);
+        } else this.agentError('COST', `Jupiter buy quote: ${b.error || 'no outAmount'}`);
+        cost = R.checkCost(lamports, sellOutLamports, CONFIG.cost, CONFIG.paper.networkFeeSolPerSwap);
+        this.agent('COST', { status: buyQuote && sellOutLamports ? 'idle' : 'error', runs: s.agents.COST.runs + 1 });
+        ok = add('COST', cost, buyQuote ? { tokensOut: buyQuote.outAmount, priceImpactPct: buyQuote.priceImpactPct } : {});
+      }
+
+      // CHIEF decision on the rules
+      let decision = R.chiefDecide(reports, REQUIRED_FOR_BUY);
+      let aiNote = null;
+      if (decision.decision === 'approve' && CONFIG.ai.enabled) {
+        const ai = await chiefSecondOpinion({
+          symbol: sym, liquidityUsd: m.liquidityUsd, volume24hUsd: m.volume24h, h24: m.h24, h6: m.h6, h1: m.h1, m5: m.m5,
+          pullbackPct: c.pullback.numbers.pullbackPct, aboveLow15mPct: c.bounce.numbers.aboveLow15mPct, buys5m: m.buys5m, sells5m: m.sells5m,
+          top10HolderPct: safety && safety.numbers.top10HolderPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct, ageDays: c.universe.numbers.ageDays
+        }, CONFIG.ai, s.ai, store.utcDay(Date.now()));
+        aiNote = ai.used ? `AI ${ai.block ? 'BLOCK' : 'ALLOW'}: ${ai.reason}` : ai.reason;
+        this.say('CHIEF', `AI second opinion on ${sym}: ${aiNote}`, { aiCallsToday: s.ai.calls, cap: CONFIG.ai.dailyCallCap }, ai.block ? 'veto' : 'info');
+        if (ai.block) decision = { decision: 'veto', reason: `Chief AI blocked: ${ai.reason}`, approvedBy: decision.approvedBy, vetoedBy: ['CHIEF-AI'] };
+      }
+      // final risk re-check right before booking (sells may have run in between; buys are serialised)
+      if (decision.decision === 'approve') {
+        const lim2 = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, Date.now());
+        if (!lim2.pass) decision = { decision: 'veto', reason: `RISK re-check: ${lim2.reason}`, approvedBy: decision.approvedBy, vetoedBy: ['RISK'] };
+      }
+
+      const rec = { ts: new Date().toISOString(), mint: c.mint, symbol: sym, decision: decision.decision, reason: decision.reason, reports: reports.map((r) => ({ agent: r.agent, decision: r.decision, reason: r.reason })) };
+      s.decisions.push(rec); if (s.decisions.length > 100) s.decisions.splice(0, s.decisions.length - 100);
+      const chief = s.agents.CHIEF; chief.runs++;
+      if (decision.decision === 'approve') {
+        chief.approvals++;
+        if (this.scanPass) this.scanPass.CHIEF++;
+        this.say('CHIEF', `APPROVED paper buy of ${sym}: ${decision.reason}. Waiting ${CONFIG.cost.reQuoteDelayMs / 1000} s, then re-quoting before booking.`, { approvedBy: decision.approvedBy }, 'approve', 'EXECUTOR');
+        const fill = await this.reQuoteBeforeBuy(c.mint, sym, buyQuote);
+        if (fill.cancel) {
+          rec.decision = 'cancelled'; rec.reason = fill.reason;
+          s.vetoCounts.EXECUTOR = (s.vetoCounts.EXECUTOR || 0) + 1;
+          s.agents.EXECUTOR.vetoes++;
+          this.say('EXECUTOR', `BUY CANCELLED for ${sym}: ${fill.reason}`, fill.numbers, 'veto', 'CHIEF');
+        } else {
+          const lim3 = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, Date.now());
+          if (!lim3.pass) {
+            rec.decision = 'cancelled'; rec.reason = `RISK re-check after re-quote: ${lim3.reason}`;
+            s.vetoCounts.RISK = (s.vetoCounts.RISK || 0) + 1;
+            this.say('RISK', `BUY CANCELLED for ${sym}: ${lim3.reason}`, lim3.numbers, 'veto', 'CHIEF');
+          } else {
+            this.paperBuy(c, m, fill.quote, sellOutLamports * Number(fill.quote.outAmount) / Number(buyQuote.outAmount), reports, decision, aiNote, safety, cost, fill.numbers);
+          }
+        }
+      } else {
+        chief.vetoes++;
+        for (const v of decision.vetoedBy) s.vetoCounts[v] = (s.vetoCounts[v] || 0) + 1;
+        if (!decision.vetoedBy.length) s.vetoCounts.MISSING = (s.vetoCounts.MISSING || 0) + 1;
+        this.say('CHIEF', `NO BUY on ${sym}: ${decision.reason}.`, { vetoedBy: decision.vetoedBy }, 'veto');
+      }
+      this.agent('CHIEF', { status: 'idle' });
+      this.save();
+    } catch (e) {
+      this.agentError('CHIEF', e.message);
+      this.say('CHIEF', `Evaluation of ${sym} failed safely (${e.message}) – no buy.`, null, 'veto');
+    } finally {
+      this.running.buy = false;
+    }
+  }
+
+  // ---------- EXECUTOR: second buy quote, 5 s after the Chief approves ----------
+  // The second quote is what the paper buy uses for entry. If it gives more than 1% fewer tokens
+  // than the first quote (the one the Cost Checker used), or cannot be fetched, the buy is cancelled.
+  async reQuoteBeforeBuy(mint, sym, firstQuote) {
+    const cc = CONFIG.cost;
+    await new Promise((r) => setTimeout(r, cc.reQuoteDelayMs));
+    const lamports = Math.round(CONFIG.paper.tradeSizeSol * 1e9);
+    const url = cc.quoteUrl.replace('{in}', SOL_MINT).replace('{out}', mint).replace('{amount}', lamports).replace('{slippage}', cc.slippageBps);
+    const res = await fetchJson(url);
+    const first = Number(firstQuote.outAmount);
+    if (!res.ok || !res.data || !res.data.outAmount) {
+      return { cancel: true, reason: `second Jupiter buy quote failed (${res.error || 'no outAmount'}) – cannot price the entry`, numbers: { firstTokens: first } };
+    }
+    const second = Number(res.data.outAmount);
+    const diffPct = (second / first - 1) * 100; // negative = fewer tokens
+    const numbers = { firstTokens: first, secondTokens: second, diffPct: R.r2(diffPct), delayMs: cc.reQuoteDelayMs };
+    this.say('EXECUTOR', `${sym}: second buy quote after ${cc.reQuoteDelayMs / 1000} s gives ${second} tokens vs ${first} on the first (${R.r2(diffPct)}%).`, numbers, 'info', 'CHIEF');
+    if (diffPct < -cc.maxReQuoteTokenLossPct) {
+      return { cancel: true, reason: `second quote gives ${R.r2(-diffPct)}% fewer tokens than the first (> ${cc.maxReQuoteTokenLossPct}%) – price moved against us`, numbers };
+    }
+    // fresh sell-side estimate for the entry mark: scale the first sell quote to the new token amount
+    return { cancel: false, quote: res.data, numbers };
+  }
+
+  // ---------- EXECUTOR: paper buy ----------
+  paperBuy(c, m, buyQuote, sellOutLamports, reports, decision, aiNote, safety, cost, reQuote) {
+    const s = this.state; const now = Date.now();
+    const size = CONFIG.paper.tradeSizeSol; const fee = CONFIG.paper.networkFeeSolPerSwap;
+    const initialSellSol = sellOutLamports / 1e9;
+    const pnl = R.afterCostPnl(initialSellSol, size, fee);
+    const trade = {
+      id: `T${now}-${c.mint.slice(0, 6)}`,
+      mint: c.mint, symbol: m.symbol, pairAddress: m.pairAddress,
+      openedAt: now, sizeSol: size, buyFeeSol: fee,
+      tokensRaw: String(buyQuote.outAmount),
+      entry: {
+        priceNative: m.priceNative, liquidityUsd: m.liquidityUsd, volume24h: m.volume24h, h24: m.h24, h6: m.h6, h1: m.h1, m5: m.m5,
+        vs3hPct: c.trend.numbers.vs3hPct, pullbackPct: c.pullback.numbers.pullbackPct, high2h: c.pullback.numbers.high2h,
+        aboveLow15mPct: c.bounce.numbers.aboveLow15mPct, buys5m: m.buys5m, sells5m: m.sells5m, volume5m: m.volume5m,
+        top10HolderPct: safety && safety.numbers.top10HolderPct, top10RawPct: safety && safety.numbers.top10RawPct, roundTripCostPct: cost && cost.numbers.roundTripCostPct,
+        firstQuoteTokens: reQuote && reQuote.firstTokens, reQuoteDiffPct: reQuote && reQuote.diffPct,
+        allInCostPct: cost && cost.numbers.allInCostPct, ageDays: c.universe.numbers.ageDays, priceImpactPct: buyQuote.priceImpactPct
+      },
+      approvedBy: decision.approvedBy.concat(['CHIEF']),
+      vetoedBy: [],
+      aiNote,
+      lastQuoteSol: initialSellSol, lastQuoteAt: now,
+      pnlSol: pnl.pnlSol, pnlPct: pnl.pnlPct, peakPnlPct: pnl.pnlPct,
+      quoteFailures: 0
+    };
+    s.openTrades.push(trade);
+    s.coinMemory[c.mint] = Object.assign(s.coinMemory[c.mint] || {}, { lastTradeAt: now });
+    this.agent('EXECUTOR', { lastRunAt: new Date().toISOString() });
+    this.say('EXECUTOR', `PAPER BUY ${m.symbol}: 0.1 SOL -> ${trade.tokensRaw} raw tokens (second Jupiter quote), fee ${fee} SOL. Immediate after-cost P&L ${R.r2(pnl.pnlPct)}%.`,
+      { tokensRaw: trade.tokensRaw, roundTripCostPct: trade.entry.roundTripCostPct, open: s.openTrades.length }, 'executed');
+    this.save();
+  }
+
+  // ---------- EXECUTOR: mark open trades every 15 s, exits ----------
+  async runMark() {
+    if (this.running.mark) return;
+    this.running.mark = true;
+    const s = this.state;
+    try {
+      this.rollDay();
+      if (!s.openTrades.length) { this.agent('EXECUTOR', { status: 'idle' }); return; }
+      this.agent('EXECUTOR', { status: 'working', lastRunAt: new Date().toISOString() });
+      const fee = CONFIG.paper.networkFeeSolPerSwap;
+      for (const t of s.openTrades.slice()) {
+        const url = CONFIG.cost.quoteUrl.replace('{in}', t.mint).replace('{out}', SOL_MINT).replace('{amount}', t.tokensRaw).replace('{slippage}', CONFIG.cost.slippageBps);
+        const res = await fetchJson(url);
+        const now = Date.now();
+        let pnlPct = null;
+        if (res.ok && res.data && res.data.outAmount) {
+          const sol = Number(res.data.outAmount) / 1e9;
+          const p = R.afterCostPnl(sol, t.sizeSol, fee);
+          t.lastQuoteSol = sol; t.lastQuoteAt = now; t.pnlSol = p.pnlSol; t.pnlPct = p.pnlPct; t.quoteFailures = 0;
+          pnlPct = p.pnlPct;
+        } else {
+          t.quoteFailures = (t.quoteFailures || 0) + 1;
+          this.say('EXECUTOR', `Sell quote for ${t.symbol} failed (${t.quoteFailures}/${CONFIG.exits.maxQuoteFailures}): ${res.error || 'no outAmount'}`, null, 'error');
+        }
+        const ex = R.decideExit(t, pnlPct, CONFIG.exits, now);
+        if (pnlPct !== null) t.peakPnlPct = Math.max(t.peakPnlPct ?? pnlPct, pnlPct);
+        if (ex.exit) this.paperSell(t, ex, now);
+      }
+      s.lastMarkAt = new Date().toISOString();
+      this.agent('EXECUTOR', { status: 'idle', runs: s.agents.EXECUTOR.runs + 1 });
+      this.save();
+    } catch (e) {
+      this.agentError('EXECUTOR', e.message);
+      this.say('EXECUTOR', `Mark loop error handled: ${e.message}`, null, 'error');
+    } finally {
+      this.running.mark = false;
+    }
+  }
+
+  paperSell(t, ex, now) {
+    const s = this.state; const fee = CONFIG.paper.networkFeeSolPerSwap;
+    const exitSol = t.lastQuoteSol; // fresh quote, or last good quote for QUOTE_FAILED
+    const p = R.afterCostPnl(exitSol, t.sizeSol, fee);
+    const closed = Object.assign({}, t, { closedAt: now, exitSol, feesSol: 2 * fee, pnlSol: p.pnlSol, pnlPct: p.pnlPct, exitReason: ex.reason, exitNote: ex.note });
+    s.openTrades = s.openTrades.filter((x) => x.id !== t.id);
+    s.closedTrades.push(closed);
+    s.balanceSol += p.pnlSol;
+    // daily P&L counts trades closed on the current UTC day
+    if (store.utcDay(now) === s.risk.day) s.risk.dayPnlSol += p.pnlSol;
+    const mem = s.coinMemory[t.mint] || (s.coinMemory[t.mint] = {});
+    mem.lastTradeAt = now;
+    if (ex.reason === 'STOP_LOSS') mem.stopLossAt = now;
+    if (p.pnlSol < 0) s.risk.consecutiveLosses++; else s.risk.consecutiveLosses = 0;
+    this.say('EXECUTOR', `PAPER SELL ${t.symbol} [${ex.reason}] ${ex.note}. Exit ${R.r4(exitSol)} SOL, P&L ${R.r4(p.pnlSol)} SOL (${R.r2(p.pnlPct)}%) after fees. Balance ${R.r4(s.balanceSol)} SOL.`,
+      { exitSol: R.r4(exitSol), pnlSol: R.r4(p.pnlSol), pnlPct: R.r2(p.pnlPct), heldMin: R.r2((now - t.openedAt) / MIN) }, 'executed');
+    if (s.risk.consecutiveLosses >= CONFIG.risk.maxConsecutiveLosses) {
+      s.risk.cooldownUntil = now + CONFIG.risk.lossStreakPauseHours * 60 * MIN;
+      this.say('RISK', `${s.risk.consecutiveLosses} losing trades in a row: no new buys until ${new Date(s.risk.cooldownUntil).toISOString()}.`, { consecutiveLosses: s.risk.consecutiveLosses }, 'veto');
+      s.risk.consecutiveLosses = 0;
+    }
+    if (s.risk.dayPnlSol <= CONFIG.risk.dailyLossLimitSol) this.say('RISK', `Daily loss limit reached (${R.r4(s.risk.dayPnlSol)} SOL). No more buys today (UTC).`, null, 'veto');
+    if (s.balanceSol < CONFIG.risk.reviewBalanceSol) this.say('RISK', `REVIEW NEEDED: paper balance ${R.r4(s.balanceSol)} SOL is below ${CONFIG.risk.reviewBalanceSol} SOL. Buying stopped.`, null, 'veto');
+    this.save();
+  }
+
+  // ---------- PERFORMANCE ----------
+  runPerformanceReview(trades, label) {
+    const s = this.state;
+    this.agent('PERFORMANCE', { status: 'working', lastRunAt: new Date().toISOString() });
+    const review = performanceReview(trades, s.closedTrades, CONFIG, s.vetoCounts, label);
+    review.at = new Date().toISOString();
+    s.reviews.push(review); if (s.reviews.length > 60) s.reviews.splice(0, s.reviews.length - 60);
+    this.agent('PERFORMANCE', { status: 'idle', runs: s.agents.PERFORMANCE.runs + 1 });
+    this.say('PERFORMANCE', `${label} review: ${review.summary[0]} Suggestion: ${review.suggestions[0]}`, { trades: trades.length }, 'suggest', 'CHIEF');
+    return review;
+  }
+
+  // ---------- status for the API ----------
+  status() {
+    const s = this.state; const now = Date.now();
+    const today = store.utcDay(now);
+    const inTrades = s.openTrades.reduce((a, t) => a + t.sizeSol, 0);
+    const buyFeesOpen = s.openTrades.reduce((a, t) => a + (t.buyFeeSol || 0), 0);
+    const openValue = s.openTrades.reduce((a, t) => a + (t.lastQuoteSol || 0) - CONFIG.paper.networkFeeSolPerSwap, 0);
+    const cash = s.balanceSol - inTrades - buyFeesOpen;
+    const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, CONFIG.paper.tradeSizeSol, now);
+    const reviewNeeded = s.balanceSol < CONFIG.risk.reviewBalanceSol;
+    return {
+      mode: 'PAPER',
+      paperOnly: 'No private keys, no wallet, no signing, no swaps. Jupiter is used for quotes only.',
+      now: new Date(now).toISOString(),
+      startedAt: new Date(this.startedAt).toISOString(),
+      statePath: store.STATE_PATH,
+      wallet: {
+        startBalanceSol: s.startBalanceSol,
+        balanceSol: R.r4(s.balanceSol),            // realised: start + closed P&L
+        cashSol: R.r4(cash),                        // not locked in open trades
+        openTradesValueSol: R.r4(openValue),        // live sell-quote value minus sell fee
+        equitySol: R.r4(cash + openValue),          // what you'd have if everything were sold now
+        totalPnlSol: R.r4(s.balanceSol - s.startBalanceSol)
+      },
+      reviewNeeded,
+      banner: reviewNeeded ? 'REVIEW NEEDED' : null,
+      buying: { allowed: lim.pass, reason: lim.reason },
+      risk: { day: s.risk.day, dayPnlSol: R.r4(s.risk.dayPnlSol), consecutiveLosses: s.risk.consecutiveLosses, cooldownUntil: s.risk.cooldownUntil ? new Date(s.risk.cooldownUntil).toISOString() : null },
+      watchlistSize: Object.keys(s.watchlist).length,
+      lastScan: { discovery: s.lastDiscoveryAt, market: s.lastMarketAt, mark: s.lastMarkAt },
+      openTrades: s.openTrades.map((t) => ({
+        id: t.id, coin: t.symbol, mint: t.mint, openedAt: new Date(t.openedAt).toISOString(), minutesHeld: R.r2((now - t.openedAt) / MIN),
+        sizeSol: t.sizeSol, liveSellQuoteSol: R.r4(t.lastQuoteSol), lastQuoteAt: new Date(t.lastQuoteAt).toISOString(),
+        pnlSol: R.r4(t.pnlSol), pnlPct: R.r2(t.pnlPct), peakPnlPct: R.r2(t.peakPnlPct), quoteFailures: t.quoteFailures,
+        roundTripCostPct: t.entry.roundTripCostPct, approvedBy: t.approvedBy
+      })),
+      teamChat: s.chat.slice(-CONFIG.team.chatShow).reverse(),
+      agents: Object.values(s.agents),
+      stats: {
+        today: computeStats(s.closedTrades.filter((t) => store.utcDay(t.closedAt) === today)),
+        allTime: computeStats(s.closedTrades)
+      },
+      recentDecisions: s.decisions.slice(-10).reverse(),
+      vetoCounts: s.vetoCounts,
+      latestReview: s.reviews[s.reviews.length - 1] || null,
+      ai: { enabled: CONFIG.ai.enabled, agent: CONFIG.ai.agent, model: CONFIG.ai.enabled ? CONFIG.ai.model : null, callsToday: s.ai.day === today ? s.ai.calls : 0, dailyCap: CONFIG.ai.dailyCallCap, failures: s.ai.failures, blocks: s.ai.blocks },
+      sources: sourceStatus(),
+      config: CONFIG
+    };
+  }
+}
+
+module.exports = { Desk, ROSTER, REQUIRED_FOR_BUY };

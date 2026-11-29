@@ -1,0 +1,319 @@
+'use strict';
+// Offline tests on made-up data: entry rules, exit rules, Chief veto, stats, 429 back-off.
+// No network calls are made.
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+process.env.STATE_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'smd-test-')), 'state.json');
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { CONFIG } = require('../src/config');
+const R = require('../src/rules');
+const { computeStats, tradesToCsv, performanceReview } = require('../src/stats');
+const http = require('../src/http');
+
+const MIN = 60000;
+const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
+
+// A coin that rallied, pulled back ~12% from its 2-h high, and is now bouncing.
+function makeHistory() {
+  const h = [];
+  for (let i = 185; i >= 1; i--) {
+    const ts = NOW - i * MIN;
+    let p;
+    if (i > 120) p = 1.0;                       // 3 h ago: 1.00
+    else if (i > 60) p = 1.0 + (120 - i) * 0.0045; // climbs to ~1.27
+    else if (i > 10) p = 1.27 - (60 - i) * 0.003;  // pulls back to ~1.12
+    else p = 1.10;                              // 15-min low area
+    h.push([ts, p]);
+  }
+  return h;
+}
+const goodMarket = () => ({
+  priceNative: 1.125, liquidityUsd: 600000, volume24h: 2500000, volume5m: 9000,
+  buys5m: 80, sells5m: 40, m5: 1.2, h1: -8, h6: 3, h24: 35,
+  pairCreatedAt: NOW - 10 * 24 * 60 * MIN
+});
+
+test('entry rules: a clean pullback-and-bounce setup passes every check', () => {
+  const m = goodMarket(); const h = makeHistory();
+  assert.equal(R.checkUniverse(m, CONFIG.entry, NOW).pass, true);
+  assert.equal(R.checkTrend(m, h, CONFIG.entry, NOW).pass, true);
+  const pb = R.checkPullback(m, h, CONFIG.entry, NOW);
+  assert.equal(pb.pass, true, pb.reason);
+  assert.ok(pb.numbers.pullbackPct >= 8 && pb.numbers.pullbackPct <= 20);
+  const bo = R.checkBounce(m, h, CONFIG.entry, NOW);
+  assert.equal(bo.pass, true, bo.reason);
+});
+
+test('entry rules: each failure is caught with a reason', () => {
+  const h = makeHistory();
+  assert.match(R.checkUniverse({ ...goodMarket(), liquidityUsd: 90000 }, CONFIG.entry, NOW).reason, /liquidity/);
+  assert.match(R.checkUniverse({ ...goodMarket(), pairCreatedAt: NOW - 24 * 60 * MIN }, CONFIG.entry, NOW).reason, /age/);
+  assert.match(R.checkUniverse({ ...goodMarket(), volume24h: 100000 }, CONFIG.entry, NOW).reason, /24h volume/);
+  assert.match(R.checkTrend({ ...goodMarket(), h24: 10 }, h, CONFIG.entry, NOW).reason, /h24/);
+  assert.match(R.checkTrend({ ...goodMarket(), h6: -1 }, h, CONFIG.entry, NOW).reason, /h6/);
+  assert.match(R.checkTrend({ ...goodMarket(), priceNative: 0.95 }, h, CONFIG.entry, NOW).reason, /3h-ago/);
+  assert.match(R.checkTrend(goodMarket(), h.slice(-60), CONFIG.entry, NOW).reason, /3 h ago/);
+  assert.match(R.checkPullback({ ...goodMarket(), priceNative: 1.25 }, h, CONFIG.entry, NOW).reason, /pullback .* < 8/);
+  assert.match(R.checkPullback({ ...goodMarket(), priceNative: 0.98 }, h, CONFIG.entry, NOW).reason, /too deep/);
+  assert.match(R.checkPullback({ ...goodMarket(), h1: -2 }, h, CONFIG.entry, NOW).reason, /h1/);
+  assert.match(R.checkBounce({ ...goodMarket(), m5: 0.2 }, h, CONFIG.entry, NOW).reason, /m5/);
+  assert.match(R.checkBounce({ ...goodMarket(), buys5m: 50, sells5m: 45 }, h, CONFIG.entry, NOW).reason, /buys\/sells/);
+  assert.match(R.checkBounce({ ...goodMarket(), volume5m: 1500 }, h, CONFIG.entry, NOW).reason, /5-min volume/);
+  assert.match(R.checkBounce({ ...goodMarket(), priceNative: 1.105 }, h, CONFIG.entry, NOW).reason, /15-min low/);
+});
+
+test('hygiene, risk limits, safety and cost checks', () => {
+  const mem = { A: { lastTradeAt: NOW - 2 * 60 * MIN }, B: { lastTradeAt: NOW - 20 * 60 * MIN, stopLossAt: NOW - 24 * 60 * MIN } };
+  assert.match(R.checkHygiene('A', mem, [], CONFIG.entry, NOW).reason, /traded/);
+  assert.match(R.checkHygiene('B', mem, [], CONFIG.entry, NOW).reason, /stop loss/);
+  assert.equal(R.checkHygiene('C', mem, [], CONFIG.entry, NOW).pass, true);
+
+  const open3 = [{ sizeSol: 0.1 }, { sizeSol: 0.1 }, { sizeSol: 0.1 }];
+  const base = { balanceSol: 2, openTrades: [], dayPnlSol: 0, cooldownUntil: 0 };
+  assert.equal(R.checkRiskLimits(base, CONFIG.risk, 0.1, NOW).pass, true);
+  assert.match(R.checkRiskLimits({ ...base, openTrades: open3 }, CONFIG.risk, 0.1, NOW).reason, /max 3/);
+  assert.match(R.checkRiskLimits({ ...base, dayPnlSol: -0.2 }, CONFIG.risk, 0.1, NOW).reason, /daily loss/);
+  assert.match(R.checkRiskLimits({ ...base, cooldownUntil: NOW + MIN }, CONFIG.risk, 0.1, NOW).reason, /loss-streak/);
+  assert.match(R.checkRiskLimits({ ...base, balanceSol: 1.49 }, CONFIG.risk, 0.1, NOW).reason, /REVIEW NEEDED/);
+
+  const holders = (pct) => Array.from({ length: 10 }, () => ({ pct }));
+  assert.equal(R.checkSafety({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: holders(3) }, CONFIG.safety).pass, true);
+  assert.match(R.checkSafety({ mintAuthority: 'X', topHolders: holders(1) }, CONFIG.safety).reason, /mint authority/);
+  assert.match(R.checkSafety({ freezeAuthority: 'X', topHolders: holders(1) }, CONFIG.safety).reason, /freeze/);
+  assert.match(R.checkSafety({ rugged: true, topHolders: holders(1) }, CONFIG.safety).reason, /RUGGED/);
+  assert.match(R.checkSafety({ topHolders: holders(4) }, CONFIG.safety).reason, /top10 40% raw, 40% without pools/);
+  assert.match(R.checkSafety(null, CONFIG.safety).reason, /missing/);
+
+  assert.equal(R.checkCost(1e8, 0.992e8, CONFIG.cost, 0.0001).pass, true);   // 0.8% round trip
+  assert.match(R.checkCost(1e8, 0.985e8, CONFIG.cost, 0.0001).reason, /1\.5%/); // 1.5% > 1.2%
+  assert.equal(R.checkCost(1e8, null, CONFIG.cost, 0.0001).pass, false);
+});
+
+test('after-cost P&L includes both network fees', () => {
+  const p = R.afterCostPnl(0.1072, 0.1, 0.0001); // 0.1072 - 0.0002 - 0.1 = 0.007
+  assert.ok(Math.abs(p.pnlSol - 0.007) < 1e-12);
+  assert.ok(Math.abs(p.pnlPct - 7) < 1e-9);
+});
+
+test('exit rules: take profit, stop loss, profit lock, bounce failed, time limit, quote failures', () => {
+  const t = (minAgo, peak = 0, fails = 0) => ({ openedAt: NOW - minAgo * MIN, peakPnlPct: peak, quoteFailures: fails });
+  assert.equal(R.decideExit(t(5), 7.1, CONFIG.exits, NOW).reason, 'TAKE_PROFIT');
+  assert.equal(R.decideExit(t(5), -5.0, CONFIG.exits, NOW).reason, 'STOP_LOSS');
+  assert.equal(R.decideExit(t(5, 4.5), 0.9, CONFIG.exits, NOW).reason, 'PROFIT_LOCK');
+  assert.equal(R.decideExit(t(5, 3.9), 0.9, CONFIG.exits, NOW).exit, false);      // lock not armed
+  assert.equal(R.decideExit(t(5, 4.5), 2.0, CONFIG.exits, NOW).exit, false);      // still above floor
+  assert.equal(R.decideExit(t(46), 0.5, CONFIG.exits, NOW).reason, 'BOUNCE_FAILED');
+  assert.equal(R.decideExit(t(46), 1.5, CONFIG.exits, NOW).exit, false);          // bounce worked, keep holding
+  assert.equal(R.decideExit(t(91), 3, CONFIG.exits, NOW).reason, 'TIME_LIMIT');
+  assert.equal(R.decideExit(t(10, 0, 6), null, CONFIG.exits, NOW).reason, 'QUOTE_FAILED');
+  assert.equal(R.decideExit(t(10, 0, 5), null, CONFIG.exits, NOW).exit, false);
+});
+
+test('Chief: approves only when every required agent approves; any veto blocks', () => {
+  const req = ['TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST'];
+  const ok = (agent) => ({ agent, decision: 'approve', reason: 'ok' });
+  assert.equal(R.chiefDecide(req.map(ok), req).decision, 'approve');
+  const veto = R.chiefDecide([ok('TREND'), ok('BOUNCE'), ok('RISK'), { agent: 'SAFETY', decision: 'veto', reason: 'freeze authority NOT revoked' }, ok('COST')], req);
+  assert.equal(veto.decision, 'veto');
+  assert.deepEqual(veto.vetoedBy, ['SAFETY']);
+  assert.match(veto.reason, /SAFETY vetoed: freeze authority/);
+  const missing = R.chiefDecide([ok('TREND'), ok('BOUNCE'), ok('RISK')], req);
+  assert.equal(missing.decision, 'veto');
+  assert.match(missing.reason, /no approval from SAFETY, COST/);
+});
+
+test('Chief inside the Desk: Risk Manager veto stops the buy before any network call', async () => {
+  const store = require('../src/store');
+  const { Desk } = require('../src/team');
+  const state = store.freshState();
+  const mint = 'TestMint1111111111111111111111111111111111';
+  state.watchlist[mint] = { mint, symbol: 'TEST', lastSeen: Date.now(), sources: [] };
+  state.market[mint] = { ...goodMarket(), symbol: 'TEST', mint };
+  state.coinMemory[mint] = { lastTradeAt: Date.now() - 60 * MIN }; // traded 1 h ago -> hygiene veto
+  const desk = new Desk(state);
+  const fakeCheck = { pass: true, reason: 'ok', numbers: { pullbackPct: 12, aboveLow15mPct: 2, ageDays: 10, vs3hPct: 12 } };
+  await desk.chiefConsider({ mint, universe: fakeCheck, trend: fakeCheck, pullback: fakeCheck, bounce: fakeCheck });
+  assert.equal(state.openTrades.length, 0);
+  const last = state.decisions[state.decisions.length - 1];
+  assert.equal(last.decision, 'veto');
+  assert.match(last.reason, /RISK vetoed: traded/);
+  assert.ok(state.chat.some((m) => m.from === 'CHIEF' && /NO BUY on TEST/.test(m.text)));
+  assert.equal(state.vetoCounts.RISK, 1);
+});
+
+test('stats: averages, average without best trade, exit reasons, CSV', () => {
+  const tr = (pct, reason) => ({ symbol: 'X', mint: 'M', openedAt: NOW - 30 * MIN, closedAt: NOW, sizeSol: 0.1, pnlPct: pct, pnlSol: pct / 1000, exitReason: reason, entry: { roundTripCostPct: 0.5 }, approvedBy: ['TREND', 'CHIEF'] });
+  const trades = [tr(7, 'TAKE_PROFIT'), tr(-5, 'STOP_LOSS'), tr(1, 'PROFIT_LOCK'), tr(30, 'TAKE_PROFIT')];
+  const s = computeStats(trades);
+  assert.equal(s.trades, 4); assert.equal(s.wins, 3); assert.equal(s.winRatePct, 75);
+  assert.equal(s.avgPctPerTrade, 8.25);
+  assert.equal(s.avgPctWithoutBest, 1);
+  assert.equal(s.exitReasons.TAKE_PROFIT, 2); assert.equal(s.exitReasons.STOP_LOSS, 1);
+  assert.equal(s.bestTrade.pnlPct, 30); assert.equal(s.worstTrade.pnlPct, -5);
+  const csv = tradesToCsv(trades).trim().split('\n');
+  assert.equal(csv.length, 5);
+  assert.ok(csv[0].startsWith('coin,mint,opened_utc,closed_utc,minutes_held'));
+  const rev = performanceReview(trades, trades, CONFIG, {}, 'Test day');
+  assert.ok(rev.suggestions.length >= 1);
+  assert.match(rev.note, /never changes the CONFIG/);
+});
+
+test('fetch helper: 429 triggers a 60 s back-off and never throws', async () => {
+  http._resetForTests();
+  let calls = 0;
+  const fake = async () => { calls++; return { status: 429, ok: false, json: async () => ({}) }; };
+  const a = await http.fetchJson('https://example.invalid/a', { fetchImpl: fake });
+  assert.equal(a.ok, false); assert.equal(a.status, 429);
+  const b = await http.fetchJson('https://example.invalid/b', { fetchImpl: fake });
+  assert.match(b.error, /backing off/);
+  assert.equal(calls, 1); // second call did not hit the network
+  const boom = async () => { throw new Error('socket hang up'); };
+  const c = await http.fetchJson('https://other.invalid/x', { fetchImpl: boom, retries: 0 });
+  assert.equal(c.ok, false); assert.match(c.error, /network error/);
+});
+
+test('full paper cycle with stubbed (offline) RugCheck + Jupiter: Chief approves, Executor buys, then takes profit', async () => {
+  http._resetForTests();
+  const store = require('../src/store');
+  const { Desk } = require('../src/team');
+  CONFIG.cost.reQuoteDelayMs = 0; // do not wait 5 s in tests
+  const state = store.freshState();
+  const mint = 'GoodMint111111111111111111111111111111111111';
+  state.watchlist[mint] = { mint, symbol: 'GOOD', lastSeen: Date.now(), sources: [] };
+  state.market[mint] = { ...goodMarket(), symbol: 'GOOD', mint };
+  const desk = new Desk(state);
+  let sellOut = '99300000'; // 0.0993 SOL back -> 0.7% round trip
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    const body = u.includes('rugcheck')
+      ? { mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })) }
+      : u.includes('inputMint=So111') ? { outAmount: '5000000000', priceImpactPct: '0.001' } : { outAmount: sellOut };
+    return { status: 200, ok: true, json: async () => body };
+  };
+  try {
+    const fakeCheck = { pass: true, reason: 'ok', numbers: { pullbackPct: 12, aboveLow15mPct: 2, ageDays: 10, vs3hPct: 12 } };
+    await desk.chiefConsider({ mint, universe: fakeCheck, trend: fakeCheck, pullback: fakeCheck, bounce: fakeCheck });
+    assert.equal(state.openTrades.length, 1, JSON.stringify(state.decisions));
+    const t = state.openTrades[0];
+    assert.equal(t.tokensRaw, '5000000000');
+    assert.deepEqual(t.approvedBy, ['TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST', 'CHIEF']);
+    sellOut = '107300000'; // 0.1073 - 0.0002 - 0.1 = +7.1%
+    await desk.runMark();
+    assert.equal(state.openTrades.length, 0);
+    const c = state.closedTrades[0];
+    assert.equal(c.exitReason, 'TAKE_PROFIT');
+    assert.ok(Math.abs(c.pnlSol - 0.0071) < 1e-9);
+    assert.ok(Math.abs(state.balanceSol - 2.0071) < 1e-9);
+    assert.ok(Math.abs(state.risk.dayPnlSol - 0.0071) < 1e-9);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+
+// ---------- RugCheck holder concentration without pools ----------
+test('safety: top-10 holders are measured raw and WITHOUT pool/AMM/exchange accounts', () => {
+  // 10 holders listed first (pct: 12 pool, 10 pool-by-markets, then 8 normal x4 ...), then 10 more small ones.
+  const mk = (address, pct, owner) => ({ address, owner: owner || 'own-' + address, pct });
+  const report = {
+    mintAuthority: null, freezeAuthority: null, rugged: false,
+    topHolders: [
+      mk('POOLACC', 15), mk('LPVAULT', 12), mk('W1', 4), mk('W2', 3), mk('W3', 3), mk('CEXHOT', 3, 'CEXOWNER'),
+      mk('W4', 2), mk('W5', 2), mk('W6', 2), mk('W7', 2),            // first ten => raw 48%
+      mk('W8', 1), mk('W9', 1), mk('W10', 1), mk('W11', 1)
+    ],
+    knownAccounts: { POOLACC: { name: 'Raydium Authority', type: 'AMM' }, CEXOWNER: { name: 'Binance', type: 'Exchange' }, W1: { name: 'Some locker', type: 'LOCKER' } },
+    markets: [{ pubkey: 'POOL1', liquidityA: 'VAULTA', liquidityB: 'LPVAULT', mintLP: '11111111111111111111111111111111', liquidityAAccount: { owner: 'POOL1' }, liquidityBAccount: { owner: 'POOL1' } }]
+  };
+  const hc = R.holderConcentration(report, CONFIG.safety);
+  assert.equal(R.r2(hc.raw), 48);
+  // removed: POOLACC (knownAccounts AMM), LPVAULT (address in markets), CEXHOT (owner type Exchange). Locker stays.
+  assert.deepEqual(hc.excluded.map((e) => e.address), ['POOLACC', 'LPVAULT', 'CEXHOT']);
+  // next ten non-pool holders: W1 4,W2 3,W3 3,W4 2,W5 2,W6 2,W7 2,W8 1,W9 1,W10 1 = 21
+  assert.equal(R.r2(hc.without), 21);
+  const res = R.checkSafety(report, CONFIG.safety);
+  assert.equal(res.pass, true, res.reason); // raw 48% would have failed the old rule; 21% passes
+  assert.match(res.reason, /top10 48% raw, 21% without pools/);
+  assert.equal(res.numbers.top10RawPct, 48); assert.equal(res.numbers.top10HolderPct, 21);
+});
+
+test('safety: the 35% limit applies to the without-pools number (still rejects real concentration)', () => {
+  const holders = [{ address: 'POOLACC', pct: 20 }, { address: 'A', pct: 20 }, { address: 'B', pct: 18 }, { address: 'C', pct: 1 }];
+  const rep = { topHolders: holders, knownAccounts: { POOLACC: { type: 'AMM' } } };
+  const r = R.checkSafety(rep, CONFIG.safety);
+  assert.equal(r.pass, false);
+  assert.match(r.reason, /top10 59% raw, 39% without pools \(> 35%\)/);
+  // Pool detected only via report.markets owner of a vault, and the slim cached form behaves the same
+  const full = { mintAuthority: null, freezeAuthority: null, topHolders: [{ address: 'VAULT', owner: 'POOLX', pct: 30 }, { address: 'A', pct: 5 }],
+    markets: [{ pubkey: 'POOLX', liquidityA: 'VAULT', liquidityB: 'VB', mintLP: '11111111111111111111111111111111' }], knownAccounts: { Z: { type: 'AMM' } } };
+  const slim = R.slimRugcheckReport(full, CONFIG.safety);
+  assert.equal(slim.markets, undefined);
+  assert.deepEqual(R.checkSafety(slim, CONFIG.safety).numbers.top10HolderPct, 5);
+  assert.equal(R.checkSafety(full, CONFIG.safety).pass, true);
+});
+
+test('store: default STATE_PATH is /data/state.json only when /data exists', () => {
+  const store = require('../src/store');
+  const expected = fs.existsSync('/data') && fs.statSync('/data').isDirectory() ? '/data/state.json' : path.join(process.cwd(), 'data', 'state.json');
+  assert.equal(store.defaultStatePath(), expected);
+});
+
+// ---------- second buy quote 5 s after approval ----------
+async function runBuyWithQuotes(secondOut, secondOk = true) {
+  http._resetForTests();
+  const store = require('../src/store');
+  const { Desk } = require('../src/team');
+  CONFIG.cost.reQuoteDelayMs = 0;
+  const state = store.freshState();
+  const mint = 'ReQuoteMint111111111111111111111111111111111';
+  state.watchlist[mint] = { mint, symbol: 'RQ', lastSeen: Date.now(), sources: [] };
+  state.market[mint] = { ...goodMarket(), symbol: 'RQ', mint };
+  const desk = new Desk(state);
+  let buyCalls = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('rugcheck')) return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })) }) };
+    if (u.includes('inputMint=So111')) {
+      buyCalls++;
+      if (buyCalls === 1) return { status: 200, ok: true, json: async () => ({ outAmount: '1000000' }) };
+      return secondOk ? { status: 200, ok: true, json: async () => ({ outAmount: String(secondOut) }) } : { status: 500, ok: false, json: async () => ({}) };
+    }
+    return { status: 200, ok: true, json: async () => ({ outAmount: '99500000' }) };
+  };
+  try {
+    const fc = { pass: true, reason: 'ok', numbers: { pullbackPct: 12, aboveLow15mPct: 2, ageDays: 10, vs3hPct: 12 } };
+    await desk.chiefConsider({ mint, universe: fc, trend: fc, pullback: fc, bounce: fc });
+  } finally { globalThis.fetch = realFetch; }
+  return { state, buyCalls };
+}
+
+test('re-quote: second quote (within 1%) is used for entry and the difference is logged', async () => {
+  const { state, buyCalls } = await runBuyWithQuotes(995000); // -0.5%
+  assert.equal(buyCalls, 2);
+  assert.equal(state.openTrades.length, 1);
+  assert.equal(state.openTrades[0].tokensRaw, '995000');
+  assert.equal(state.openTrades[0].entry.reQuoteDiffPct, -0.5);
+  assert.ok(state.chat.some((m) => m.from === 'EXECUTOR' && /second buy quote .* gives 995000 tokens vs 1000000 on the first \(-0.5%\)/.test(m.text)));
+});
+
+test('re-quote: more than 1% fewer tokens cancels the buy and logs why', async () => {
+  const { state } = await runBuyWithQuotes(985000); // -1.5%
+  assert.equal(state.openTrades.length, 0);
+  assert.equal(state.decisions[state.decisions.length - 1].decision, 'cancelled');
+  assert.ok(state.chat.some((m) => m.from === 'EXECUTOR' && /BUY CANCELLED for RQ: second quote gives 1.5% fewer tokens/.test(m.text)));
+  assert.equal(state.vetoCounts.EXECUTOR, 1);
+});
+
+test('re-quote: a failed second quote cancels the buy; more tokens is fine', async () => {
+  const bad = await runBuyWithQuotes(0, false);
+  assert.equal(bad.state.openTrades.length, 0);
+  assert.ok(bad.state.chat.some((m) => /BUY CANCELLED .* second Jupiter buy quote failed/.test(m.text)));
+  const better = await runBuyWithQuotes(1020000);
+  assert.equal(better.state.openTrades.length, 1);
+  assert.equal(better.state.openTrades[0].tokensRaw, '1020000');
+});
