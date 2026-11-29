@@ -10,6 +10,7 @@ const { CONFIG } = require('./src/config');
 const store = require('./src/store');
 const { Desk } = require('./src/team');
 const { tradesToCsv } = require('./src/stats');
+const { buildRadar, slimTrades } = require('./src/radar');
 
 process.on('unhandledRejection', (e) => console.error('[guard] unhandled rejection (ignored, bot keeps running):', e && e.message ? e.message : e));
 process.on('uncaughtException', (e) => console.error('[guard] uncaught exception (ignored, bot keeps running):', e && e.message ? e.message : e));
@@ -33,6 +34,15 @@ app.get('/api/trades.csv', (req, res) => {
   res.setHeader('content-type', 'text/csv; charset=utf-8');
   res.setHeader('content-disposition', 'attachment; filename="paper-trades.csv"');
   res.send(tradesToCsv(state.closedTrades));
+});
+
+// Read-only feeds for the neon dashboard: every watched coin with how far it got
+// through the buy rules, and the closed-trade list for the equity curve.
+app.get('/api/radar', (req, res) => {
+  try { res.json(buildRadar(state, Date.now())); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.get('/api/trades', (req, res) => {
+  try { res.json(slimTrades(state.closedTrades, 300)); } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/reviews', (req, res) => res.json(state.reviews.slice().reverse()));
