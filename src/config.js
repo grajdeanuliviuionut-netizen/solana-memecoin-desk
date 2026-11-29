@@ -104,9 +104,9 @@ const CONFIG = {
 
   entry: {
     // Universe
-    minLiquidityUsd: 60000,
+    minLiquidityUsd: 80000,       // cycle 2: 60k -> 80k (7-day backtest: liq < $80k averaged -1.82% after costs)
     maxLiquidityUsd: 3000000,
-    minAgeDays: 1,
+    minAgeDays: 3,                // cycle 2: 1 -> 3 (backtest: coins 1-3 days old averaged -1.58%)
     minVolume24hUsd: 150000,
     // Trend (h24 / h6 only — do not require a 2h/3h lookback price)
     minH24Pct: 5,
@@ -212,30 +212,33 @@ const CONFIG = {
     // max = tightest allowed for 'down' knobs, loosest allowed for 'up' knobs.
     // The TUNER never touches cost cap, risk, safety, trade size or paper mode.
     knobs: [
-      { path: 'minLiquidityUsd',    step: 10000, min: 40000,  max: 150000, loosen: 'down', integer: true },
-      { path: 'minVolume24hUsd',    step: 25000, min: 75000,  max: 500000, loosen: 'down', integer: true },
-      { path: 'pullbackMinPct',     step: 0.5,   min: 3,      max: 8,      loosen: 'down' },
-      { path: 'minM5Pct',           step: 0.05,  min: 0.15,   max: 0.5,    loosen: 'down' },
-      { path: 'minBuySellRatio5m',  step: 0.05,  min: 1.05,   max: 1.3,    loosen: 'down' },
-      { path: 'minVolume5mUsd',     step: 100,   min: 200,    max: 2000,   loosen: 'down', integer: true }
+      // cycle 2: floors raised to the base rules (7-day backtest: loosened rules -0.68%/trade, base rules +0.32%)
+      { path: 'minLiquidityUsd',    step: 10000, min: 80000,  max: 150000, loosen: 'down', integer: true },
+      { path: 'minVolume24hUsd',    step: 25000, min: 150000, max: 500000, loosen: 'down', integer: true },
+      { path: 'pullbackMinPct',     step: 0.5,   min: 4,      max: 8,      loosen: 'down' },
+      { path: 'minM5Pct',           step: 0.05,  min: 0.3,    max: 0.5,    loosen: 'down' },
+      { path: 'minBuySellRatio5m',  step: 0.05,  min: 1.15,   max: 1.3,    loosen: 'down' },
+      { path: 'minVolume5mUsd',     step: 100,   min: 400,    max: 2000,   loosen: 'down', integer: true }
     ],
     // Each test strategy has its OWN knobs, steps, floors and ceilings (paths are inside CONFIG.strategies.<name>).
     // The pullback strategy uses `knobs` above (paths inside CONFIG.entry). Never: risk, safety, cost caps, size, mode.
     strategyKnobs: {
       flush: [
-        { path: 'minDropPct',          step: 1,     min: 10,     max: 16,      loosen: 'down' },
-        { path: 'heavyVolumeMultiple', step: 0.25,  min: 1.5,    max: 3,       loosen: 'down' },
-        { path: 'minBuySellRatio5m',   step: 0.05,  min: 1.1,    max: 1.5,     loosen: 'down' },
-        { path: 'minAboveLowPct',      step: 0.25,  min: 0.5,    max: 2,       loosen: 'down' },
-        { path: 'minLiquidityUsd',     step: 10000, min: 80000,  max: 150000,  loosen: 'down', integer: true }
+        // cycle 2: floors pinned at the written rules (no loosening below them)
+        { path: 'minDropPct',          step: 1,     min: 12,     max: 16,      loosen: 'down' },
+        { path: 'heavyVolumeMultiple', step: 0.25,  min: 2,      max: 3,       loosen: 'down' },
+        { path: 'minBuySellRatio5m',   step: 0.05,  min: 1.2,    max: 1.5,     loosen: 'down' },
+        { path: 'minAboveLowPct',      step: 0.25,  min: 1,      max: 2,       loosen: 'down' },
+        { path: 'minLiquidityUsd',     step: 10000, min: 100000, max: 150000,  loosen: 'down', integer: true }
       ],
       range: [
-        { path: 'bottomZonePct',       step: 2.5,   min: 15,     max: 30,      loosen: 'up' },
-        { path: 'minRangeWidthPct',    step: 0.5,   min: 2,      max: 5,       loosen: 'down' },
-        { path: 'minLiquidityUsd',     step: 100000, min: 750000, max: 1500000, loosen: 'down', integer: true }
+        // cycle 2: can't loosen past the official rules (28-day backtest: range -0.37%/trade, loosened slightly worse)
+        { path: 'bottomZonePct',       step: 2.5,   min: 15,     max: 20,      loosen: 'up' },
+        { path: 'minRangeWidthPct',    step: 0.5,   min: 3,      max: 5,       loosen: 'down' },
+        { path: 'minLiquidityUsd',     step: 100000, min: 1000000, max: 1500000, loosen: 'down', integer: true }
       ],
       fresh: [
-        { path: 'minLiquidityUsd',     step: 5000,  min: 25000,  max: 50000,   loosen: 'down', integer: true },
+        { path: 'minLiquidityUsd',     step: 5000,  min: 30000,  max: 50000,   loosen: 'down', integer: true }, // cycle 2: floor 25k -> 30k (the $30k floor stays)
         { path: 'minTxns',             step: 25,    min: 100,    max: 300,     loosen: 'down', integer: true },
         { path: 'minBuySellRatio',     step: 0.05,  min: 1.25,   max: 1.8,     loosen: 'down' }
       ]
@@ -281,8 +284,10 @@ const CONFIG = {
       heavyVolumeMultiple: 2,
       minBuySellRatio5m: 1.2,     // last 5 min: buys / sells (DexScreener txns.m5)
       minAboveLowPct: 1,          // price at least 1% above the low of the drop
-      maxAboveLowPct: 6,          // and not more than 6% above it (otherwise the rebound already happened)
+      maxAboveLowPct: 3,          // cycle 2: 6 -> 3 – not more than 3% above it (otherwise the rebound already happened)
+      requireM5Up: true,          // cycle 2: the last 5-min price change (DexScreener m5) must be > 0
       takeProfitPct: 5, stopLossPct: -4,
+      lockArmPct: 2.5, lockFloorPct: 0.5, // cycle 2: profit lock on quoted after-cost P&L – once +2.5% was reached, sell at <= +0.5%
       notUpCheckMin: 30,          // at 30 min: sell if after-cost P&L <= 0
       maxHoldMin: 60              // hard cap if it was up at 30 min but never reached +5%
     },
@@ -311,14 +316,28 @@ const CONFIG = {
       minLiquidityUsd: 30000,
       minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
       minBuySellRatio: 1.4,       // buys / sells since creation
-      // One GT call per fresh-scout run, rotating through this list. 5-min trending pages surface the young
-      // (graduated) pools that already have liquidity; new_pools page 1 only spans ~1 min of tiny bonding curves.
+      // One GT call per fresh-scout run (every 2 min), rotating through 5-min trending pages 1-4 (cycle 2: the duplicate
+      // page 1 and new_pools were dropped – new_pools only shows ~1 min of tiny bonding curves).
       freshUrls: [
         'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',
         'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2&duration=5m',
-        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',
-        'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1'
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=3&duration=5m',
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=4&duration=5m'
       ],
+      // Cycle 2: FRESH trades only the canonical PumpSwap pool of a pump.fun graduate (mint ends in "pump").
+      // Pool = PDA(["pool", u16 0, creator, mint, WSOL], PumpSwap) with creator = PDA(["pool-authority", mint], pump.fun).
+      // At discovery it is checked on-chain: owned by PumpSwap, base = the mint, quote = WSOL, lp_supply >= minPoolLpSupplyRaw
+      // and >= the LP check's minimum burned. Market data, the LP check and the buy quotes (Jupiter, PumpSwap only, route must
+      // be that exact pool) are pinned to it. Meteora and hand-made side pools are skipped. Sells use Jupiter's best route.
+      canonicalPool: {
+        enabled: true,
+        mintSuffix: 'pump',
+        pumpProgram: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',
+        jupiterDexes: 'Pump.fun Amm',
+        dexscreenerPairsUrl: 'https://api.dexscreener.com/latest/dex/pairs/solana/{pairs}',
+        maxResolvesPerRun: 8,      // each = 2 public-RPC calls (pool account + LP mint supply)
+        failCacheMin: 20           // a mint that is not a verified graduate is not re-checked for 20 min
+      },
       minReserveToWatchUsd: 15000, // GT reserve needed to put a new pool on the fresh watch list
       maxFreshWatch: 60,
       // Safety is the desk's strict rule: mint AND freeze authority revoked, top-10 holders <= 35%

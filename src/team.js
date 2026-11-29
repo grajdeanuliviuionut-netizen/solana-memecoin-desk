@@ -42,10 +42,15 @@ class Desk {
     if (!state.tuner.byStrategy) state.tuner.byStrategy = {};
     for (const k of ['strategyRisk', 'signals', 'freshWatch', 'ranges', 'rangeOwn']) if (!state[k] || typeof state[k] !== 'object') state[k] = {};
     if (!Array.isArray(state.signalsHourly)) state.signalsHourly = [];
-    tuner.applyOverrides(CONFIG.entry, state.tuner.overrides, CONFIG.tuner.knobs);
+    // saved TUNER overrides are re-applied inside the CURRENT floors / ceilings, and the saved values are clamped too
+    const clampSaved = (target, ov, knobs) => {
+      tuner.applyOverrides(target, ov, knobs);
+      for (const kb of knobs) if (Object.prototype.hasOwnProperty.call(ov, kb.path)) ov[kb.path] = tuner.getPath(target, kb.path);
+    };
+    clampSaved(CONFIG.entry, state.tuner.overrides, CONFIG.tuner.knobs);
     for (const [k, knobs] of Object.entries(CONFIG.tuner.strategyKnobs || {})) {
       const ov = state.tuner.byStrategy[k] && state.tuner.byStrategy[k].overrides;
-      if (ov && CONFIG.strategies[k]) tuner.applyOverrides(CONFIG.strategies[k], ov, knobs);
+      if (ov && CONFIG.strategies[k]) clampSaved(CONFIG.strategies[k], ov, knobs);
     }
     this.pendingTestStart = !state.test || state.test.id !== CONFIG.test.id;
     for (const [name, info] of Object.entries(ROSTER)) {
@@ -234,13 +239,34 @@ class Desk {
       if (!res.ok || !res.data || !Array.isArray(res.data.data)) { this.agentError('SCOUT', `fresh pools: ${res.error || 'bad payload'}`); return; }
       const skipMints = new Set(CONFIG.discovery.skipMints);
       const skipRe = new RegExp(CONFIG.discovery.skipSymbolPattern, 'i');
-      let added = 0;
+      let added = 0; let notPump = 0; let notGraduate = 0; let resolves = 0;
+      const cc = fc.canonicalPool;
       for (const pool of res.data.data) {
+        if (cc && cc.enabled) {
+          const g = S.freshMintFromGtPool(pool, now, fc, SOL_MINT);
+          if (!g || skipMints.has(g.mint) || skipRe.test(g.symbol) || s.watchlist[g.mint] || s.freshWatch[g.mint]) continue;
+          if (!g.mint.endsWith(cc.mintSuffix)) { notPump++; continue; }      // Meteora / hand-made coins: not a pump.fun graduate
+          const neg = (s.freshResolve || (s.freshResolve = {}))[g.mint];
+          if (neg && now - neg.at < cc.failCacheMin * MIN) continue;
+          if (resolves >= cc.maxResolvesPerRun) break;
+          resolves++;
+          const r = await this.resolveCanonicalPool(g.mint, now);
+          if (!r.ok) { s.freshResolve[g.mint] = { at: now, reason: r.reason }; notGraduate++; continue; }
+          s.freshWatch[g.mint] = { mint: g.mint, quote: SOL_MINT, pool: r.pool, pinned: true, symbol: g.symbol,
+            // pool age: GT's own date if GT listed the canonical pool, else provisional until DexScreener gives pairCreatedAt
+            poolCreatedAt: g.gtPoolCreatedAt, ageFromCanonical: g.gtPool === r.pool,
+            reserveUsd: g.gtPool === r.pool ? g.gtReserveUsd : null, listedVia: g.gtPool === r.pool ? 'canonical' : `${g.dex || 'other'} side pool`,
+            lpBurnedPct: r.burnedPct, firstSeen: now };
+          added++;
+          continue;
+        }
         const f = S.freshFromGtPool(pool, now, fc);
         if (!f || skipMints.has(f.mint) || skipRe.test(f.symbol) || f.quote !== SOL_MINT) continue;
         if (s.watchlist[f.mint]) continue; // established coin, not a fresh pool
         if (!s.freshWatch[f.mint]) { s.freshWatch[f.mint] = Object.assign(f, { firstSeen: now }); added++; }
       }
+      if (s.freshResolve) for (const [k, v] of Object.entries(s.freshResolve)) if (now - v.at > cc.failCacheMin * MIN) delete s.freshResolve[k];
+      s.freshScout = { at: new Date(now).toISOString(), url: (/page=(\d+)/.exec(url) || [])[1] || url, pools: res.data.data.length, added, notPump, notGraduate, resolves };
       this.expireFresh(now);
       if (added) this.say('SCOUT', `Fresh pools: ${added} new pool(s) added from GeckoTerminal ${url.includes('new_pools') ? 'new pools' : '5-min trending (page ' + (/page=(\d+)/.exec(url) || [])[1] + ')'}. Fresh watch list: ${Object.keys(s.freshWatch).length}.`, { added, freshWatch: Object.keys(s.freshWatch).length }, 'report');
     } catch (e) {
@@ -248,6 +274,41 @@ class Desk {
     } finally {
       this.running.fresh = false;
     }
+  }
+
+  // Canonical PumpSwap pool of a pump.fun graduate, verified on-chain: owner PumpSwap, base = mint, quote = WSOL,
+  // lp_supply >= minPoolLpSupplyRaw and >= minLockedOrBurnedPct of the LP burned. Seeds the LP-check cache.
+  async resolveCanonicalPool(mint, now = Date.now()) {
+    const fc = CONFIG.strategies.fresh; const lc = fc.lpCheck; const cc = fc.canonicalPool;
+    const c = S.canonicalPumpSwapPool(mint, cc, lc, SOL_MINT);
+    if (!c) return { ok: false, reason: 'not a pump.fun mint' };
+    const acc = await rpcCall(fetchJson, 'getAccountInfo', [c.pool, { encoding: 'base64', commitment: 'confirmed' }]);
+    if (!acc.ok) return { ok: false, reason: `RPC: ${acc.error}` };
+    const v = acc.result && acc.result.value;
+    if (!v) return { ok: false, reason: 'no canonical PumpSwap pool (not graduated)' };
+    if (v.owner !== lc.pumpSwapProgram) return { ok: false, reason: 'canonical address not owned by PumpSwap' };
+    const pp = S.parsePumpSwapPool(v.data && v.data[0]);
+    if (!pp || pp.baseMint !== mint || pp.quoteMint !== SOL_MINT) return { ok: false, reason: 'canonical pool layout / mints do not match' };
+    if (BigInt(pp.lpSupply) < BigInt(lc.minPoolLpSupplyRaw)) return { ok: false, reason: 'canonical pool nearly empty' };
+    const sup = await rpcCall(fetchJson, 'getTokenSupply', [pp.lpMint, { commitment: 'confirmed' }]);
+    if (!sup.ok || !sup.result || !sup.result.value) return { ok: false, reason: `LP mint supply: ${sup.error || 'missing'}` };
+    const burned = S.burnedPct(pp.lpSupply, sup.result.value.amount);
+    if (!(burned >= lc.minLockedOrBurnedPct)) return { ok: false, reason: `canonical pool only ${R.r2(burned)}% LP burned` };
+    const s = this.state; s.lpCache = s.lpCache || {};
+    s.lpCache[c.pool] = { at: now, info: { lockedPct: burned, source: 'solana-rpc (LP burned)', poolType: 'PumpSwap canonical (pump.fun graduate)' } };
+    return { ok: true, pool: c.pool, burnedPct: R.r2(burned) };
+  }
+
+  pinnedPool(mint) {
+    const f = this.state.freshWatch[mint];
+    if (f && f.pinned) return f.pool;
+    const t = this.state.openTrades.find((x) => x.mint === mint && x.pinnedPool);
+    return t ? t.pinnedPool : null;
+  }
+
+  // Jupiter quote URL pinned to PumpSwap when the mint has a pinned canonical pool
+  pinQuoteUrl(url, pool) {
+    return pool ? `${url}&dexes=${encodeURIComponent(CONFIG.strategies.fresh.canonicalPool.jupiterDexes)}` : url;
   }
 
   expireFresh(now = Date.now()) {
@@ -343,13 +404,24 @@ class Desk {
         const res = await fetchJson(cfg.dexscreenerUrl.replace('{mints}', batch.join(',')));
         if (!res.ok || !Array.isArray(res.data)) { failedCalls++; continue; }
         const best = {};
-        for (const p of res.data) {
-          if (!p || !p.baseToken || !p.quoteToken) continue;
-          if (p.quoteToken.address !== SOL_MINT) continue;
+        const pins = {};
+        for (const mint of batch) { const pp = s.watchlist[mint] ? null : this.pinnedPool(mint); if (pp) pins[mint] = pp; }
+        const consider = (p) => {
+          if (!p || !p.baseToken || !p.quoteToken) return;
+          if (p.quoteToken.address !== SOL_MINT) return;
           const mint = p.baseToken.address;
-          if (!batch.includes(mint)) continue;
+          if (!batch.includes(mint)) return;
+          if (pins[mint] && p.pairAddress !== pins[mint]) return; // fresh: only the canonical PumpSwap pool
           const liq = (p.liquidity && Number(p.liquidity.usd)) || 0;
           if (!best[mint] || liq > best[mint].liq) best[mint] = { liq, p };
+        };
+        for (const p of res.data) consider(p);
+        const missingPins = Object.keys(pins).filter((mint) => !best[mint]).map((mint) => pins[mint]);
+        if (missingPins.length) {
+          calls++;
+          const pr = await fetchJson(CONFIG.strategies.fresh.canonicalPool.dexscreenerPairsUrl.replace('{pairs}', missingPins.slice(0, 30).join(',')));
+          if (pr.ok && pr.data && Array.isArray(pr.data.pairs)) for (const p of pr.data.pairs) consider(p);
+          else failedCalls++;
         }
         const now = Date.now();
         for (const mint of batch) {
@@ -369,6 +441,8 @@ class Desk {
           };
           s.market[mint] = snap;
           if (s.watchlist[mint] && snap.symbol) s.watchlist[mint].symbol = snap.symbol;
+          const fw = s.freshWatch[mint];
+          if (fw && fw.pinned && snap.pairAddress === fw.pool && Number.isFinite(snap.pairCreatedAt)) { fw.poolCreatedAt = snap.pairCreatedAt; fw.ageFromCanonical = true; }
           if (Number.isFinite(snap.priceNative) && snap.priceNative > 0) {
             if (s.watchlist[mint] && snap.liquidityUsd >= (CONFIG.strategies.range.ownRangeMinLiquidityUsd || 0)) this.noteOwnRange(mint, now, snap.priceNative);
             const h = s.history[mint] || (s.history[mint] = []);
@@ -515,7 +589,11 @@ class Desk {
           if (r.pass) byStrat.range.push(mk('range', mint, r));
         }
       } else if (s.freshWatch[mint] && on('fresh')) {
-        const r = S.checkFresh(m, CONFIG.strategies.fresh, now); note('fresh', r);
+        const fw = s.freshWatch[mint]; const ccOn = CONFIG.strategies.fresh.canonicalPool && CONFIG.strategies.fresh.canonicalPool.enabled;
+        const r = ccOn && !(fw.pinned && m.pairAddress === fw.pool)
+          ? { pass: false, stage: 'universe', reason: 'canonical PumpSwap pool not resolved / not in market data', numbers: {} }
+          : S.checkFresh(m, CONFIG.strategies.fresh, now);
+        note('fresh', r);
         if (r.stage !== 'universe') univ.fresh++;
         if (r.pass) byStrat.fresh.push(mk('fresh', mint, r));
       }
@@ -675,15 +753,20 @@ class Desk {
       if (ok) {
         this.agent('COST', { status: 'working', lastRunAt: new Date().toISOString() });
         const lamports = Math.round(size * 1e9);
-        const q = (inM, outM, amt) => CONFIG.cost.quoteUrl.replace('{in}', inM).replace('{out}', outM).replace('{amount}', amt).replace('{slippage}', CONFIG.cost.slippageBps);
+        const pin = strat === 'fresh' ? this.pinnedPool(c.mint) : null; // fresh: quote through the canonical pool only
+        const q = (inM, outM, amt) => this.pinQuoteUrl(CONFIG.cost.quoteUrl.replace('{in}', inM).replace('{out}', outM).replace('{amount}', amt).replace('{slippage}', CONFIG.cost.slippageBps), pin);
+        let pinFail = null;
         const b = await fetchJson(q(SOL_MINT, c.mint, lamports));
-        if (b.ok && b.data && b.data.outAmount) {
+        if (b.ok && b.data && b.data.outAmount && pin && !S.quoteOnlyVia(b.data, pin)) pinFail = 'buy quote does not route through the canonical PumpSwap pool';
+        else if (b.ok && b.data && b.data.outAmount) {
           buyQuote = b.data;
           const sq = await fetchJson(q(c.mint, SOL_MINT, b.data.outAmount));
-          if (sq.ok && sq.data && sq.data.outAmount) sellOutLamports = Number(sq.data.outAmount);
+          if (sq.ok && sq.data && sq.data.outAmount && pin && !S.quoteOnlyVia(sq.data, pin)) pinFail = 'sell quote does not route through the canonical PumpSwap pool';
+          else if (sq.ok && sq.data && sq.data.outAmount) sellOutLamports = Number(sq.data.outAmount);
           else this.agentError('COST', `Jupiter sell quote: ${sq.error || 'no outAmount'}`);
         } else this.agentError('COST', `Jupiter buy quote: ${b.error || 'no outAmount'}`);
-        cost = R.checkCost(lamports, sellOutLamports, Object.assign({}, CONFIG.cost, { maxRoundTripPct: sc.maxRoundTripPct ?? CONFIG.cost.maxRoundTripPct }), CONFIG.paper.networkFeeSolPerSwap);
+        cost = pinFail ? { pass: false, reason: pinFail, numbers: { pinnedPool: pin } }
+          : R.checkCost(lamports, sellOutLamports, Object.assign({}, CONFIG.cost, { maxRoundTripPct: sc.maxRoundTripPct ?? CONFIG.cost.maxRoundTripPct }), CONFIG.paper.networkFeeSolPerSwap);
         this.agent('COST', { status: buyQuote && sellOutLamports ? 'idle' : 'error', runs: s.agents.COST.runs + 1 });
         ok = add('COST', cost, buyQuote ? { tokensOut: buyQuote.outAmount, priceImpactPct: buyQuote.priceImpactPct } : {});
       }
@@ -715,7 +798,7 @@ class Desk {
         chief.approvals++;
         if (this.scanPass) this.scanPass.CHIEF++;
         this.say('CHIEF', `APPROVED paper buy of ${sym}: ${decision.reason}. Waiting ${CONFIG.cost.reQuoteDelayMs / 1000} s, then re-quoting before booking.`, { approvedBy: decision.approvedBy }, 'approve', 'EXECUTOR');
-        const fill = await this.reQuoteBeforeBuy(c.mint, sym, buyQuote, size);
+        const fill = await this.reQuoteBeforeBuy(c.mint, sym, buyQuote, size, strat === 'fresh' ? this.pinnedPool(c.mint) : null);
         if (fill.cancel) {
           rec.decision = 'cancelled'; rec.reason = fill.reason;
           s.vetoCounts.EXECUTOR = (s.vetoCounts.EXECUTOR || 0) + 1;
@@ -856,16 +939,17 @@ class Desk {
   // ---------- EXECUTOR: second buy quote, 5 s after the Chief approves ----------
   // The second quote is what the paper buy uses for entry. If it gives more than 1% fewer tokens
   // than the first quote (the one the Cost Checker used), or cannot be fetched, the buy is cancelled.
-  async reQuoteBeforeBuy(mint, sym, firstQuote, sizeSol = CONFIG.paper.tradeSizeSol) {
+  async reQuoteBeforeBuy(mint, sym, firstQuote, sizeSol = CONFIG.paper.tradeSizeSol, pin = null) {
     const cc = CONFIG.cost;
     await new Promise((r) => setTimeout(r, cc.reQuoteDelayMs));
     const lamports = Math.round(sizeSol * 1e9);
-    const url = cc.quoteUrl.replace('{in}', SOL_MINT).replace('{out}', mint).replace('{amount}', lamports).replace('{slippage}', cc.slippageBps);
+    const url = this.pinQuoteUrl(cc.quoteUrl.replace('{in}', SOL_MINT).replace('{out}', mint).replace('{amount}', lamports).replace('{slippage}', cc.slippageBps), pin);
     const res = await fetchJson(url);
     const first = Number(firstQuote.outAmount);
     if (!res.ok || !res.data || !res.data.outAmount) {
       return { cancel: true, reason: `second Jupiter buy quote failed (${res.error || 'no outAmount'}) – cannot price the entry`, numbers: { firstTokens: first } };
     }
+    if (pin && !S.quoteOnlyVia(res.data, pin)) return { cancel: true, reason: 'second buy quote does not route through the canonical PumpSwap pool', numbers: { firstTokens: first } };
     const second = Number(res.data.outAmount);
     const diffPct = (second / first - 1) * 100; // negative = fewer tokens
     const numbers = { firstTokens: first, secondTokens: second, diffPct: R.r2(diffPct), delayMs: cc.reQuoteDelayMs };
@@ -888,6 +972,7 @@ class Desk {
     const trade = {
       id: `T${now}-${c.mint.slice(0, 6)}`,
       mint: c.mint, symbol: m.symbol, pairAddress: m.pairAddress,
+      pinnedPool: strat === 'fresh' ? this.pinnedPool(c.mint) : undefined,
       openedAt: now, sizeSol: size, buyFeeSol: fee,
       tokensRaw: String(buyQuote.outAmount),
       strategy: strat,
@@ -1205,6 +1290,7 @@ class Desk {
       strategies: this.strategyStatus(now),
       strategyShared: this.lastShared || null,
       lastScan: s.lastScan || null,
+      freshScout: s.freshScout || null, // last FRESH scout run: GT page, pools seen, canonical graduates added, skips
       config: CONFIG
     };
   }

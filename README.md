@@ -103,6 +103,23 @@ Definitions:
     scan; includes the earlier per-scan total), `uniqueSince`, `last` (last 20 outcome changes).
   - `[scan]` line: `LP_reject=` = distinct pools rejected **in that scan**; `LP_pools_rejected=` = distinct pools
     rejected **in total**.
+- **Improvement cycle 2 (tightening only + fresh discovery):**
+  - FRESH trades only the **canonical PumpSwap pool of a pump.fun graduate** (mint ends in `pump`): the pool address is
+    derived (PDA of pool index 0, the pump.fun pool-authority, the mint and WSOL) and checked on-chain at discovery
+    (owned by PumpSwap, base = mint, quote = WSOL, LP ≥ `minPoolLpSupplyRaw`, ≥ 90% of the LP burned). Market data
+    (DexScreener pair = that pool, fetched by pair address if the token list does not include it), the pool age, the
+    LP check and the buy / cost quotes (Jupiter `dexes=Pump.fun Amm`, every hop must be that pool) are pinned to it.
+    Meteora and hand-made side pools are skipped. Sells (exits) still use Jupiter's best route so a position can always
+    be closed. Discovery: 5-min trending pages 1-4 (one GT call per 2 min); a pump mint listed under another dex is
+    resolved to its PumpSwap pool. `status.freshScout` shows the last scout run. No cheap feed of new PumpSwap pools
+    exists (GT's dex pool list only sorts by 24h volume / tx count; pump.fun's API is 403 from servers), so a
+    migration watch is not added.
+  - PULLBACK: min liquidity $60k → $80k, min age 1 → 3 days; TUNER floors = the base rules (liq $80k, 24h vol $150k,
+    pullback 4%, m5 0.3%, buys/sells 1.15, 5-min vol $400).
+  - RANGE: TUNER can't loosen past bottom 20% / width 3% / liquidity $1M.
+  - FLUSH: max 3% (was 6%) above the low, last 5-min change must be > 0, profit lock (armed at +2.5% quoted after-cost
+    P&L, sells at ≤ +0.5%); TUNER floors = written rules (buys/sells 1.2, drop 12%, volume 2x, 1% off the low, $100k).
+  - Saved TUNER overrides below the new floors are clamped up at start-up.
 - Fresh pools safety stays strict: mint AND freeze authority revoked, top-10 holders ≤ 35% (RugCheck, then the Solana
   RPC fallback). If safety can't be verified, no buy.
 
@@ -212,7 +229,7 @@ Rules change **only** by editing this file and restarting. The bot never changes
 | `market.minSampleGapMs` | 50000 | At most one own sample per minute |
 | `historyBackfill.enabled` | true | Fill missing 3-h history from GeckoTerminal 1-min candles (SOL-priced) for coins already passing universe + h24/h6 |
 | `historyBackfill.maxPerTick` | 4 | Backfill calls per market tick |
-| `entry.minLiquidityUsd` / `maxLiquidityUsd` | 150000 / 3000000 | Universe: pool liquidity |
+| `entry.minLiquidityUsd` / `maxLiquidityUsd` | 80000 / 3000000 | Universe: pool liquidity (TUNER floor $80k) |
 | `entry.minAgeDays` | 3 | Universe: pair age |
 | `entry.minVolume24hUsd` | 500000 | Universe: 24-h volume |
 | `entry.minH24Pct` / `minH6Pct` | 15 / 0 | Strong trend |
