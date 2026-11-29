@@ -243,6 +243,12 @@ const CONFIG = {
   // ---------- 7-day strategy test: four strategies side by side, ONE shared 2.0 SOL paper wallet ----------
   // Shared (whole desk): max 3 open, max 0.3 SOL in trades, -0.2 SOL daily stop, REVIEW NEEDED below 1.5 SOL.
   // Per strategy: its own trade size, cost cap, exits, TUNER knobs, signal counts and 3-loss / 3-h cooldown.
+  // One-shot manual unlocks of ONE strategy's loss-streak pause, asked for by the user.
+  // Applied once at startup (recorded in state.manualUnlocks, never re-applied) and only before validUntil.
+  // Resets only that strategy's cooldown and loss streak; shared limits, other strategies and the LP check are untouched.
+  manualUnlocks: [
+    { id: 't16u-fresh-2026-11-29', strategy: 'fresh', validUntil: '2026-11-29T17:10:57Z', note: 'manual unlock by Liviu (t16u: "unlock it")' }
+  ],
   test: {
     id: 'four-strategies-7d-2026-11',
     days: 7,                      // flagged complete after 7 days; the desk does NOT stop by itself

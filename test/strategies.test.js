@@ -471,3 +471,26 @@ test('LP gate on-chain when RugCheck has no LP data: PumpSwap burned passes, Pum
   await run(async () => ok({ value: { owner: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P', data: ['', 'base64'] } }), true);
   await run(async () => ({ status: 429, ok: false, json: async () => ({}) }), false, /could not be verified/);
 });
+
+
+test('manual unlock: clears only that strategy\'s pause once, logs it, never re-applies; expired unlocks are ignored', async () => {
+  await withDesk(async ({ desk, state }) => {
+    const now = Date.parse('2026-11-29T15:30:00Z');
+    state.strategyRisk.fresh = { consecutiveLosses: 1, cooldownUntil: now + 3600e3, dayPnlSol: -0.13, day: '2026-11-29' };
+    state.strategyRisk.flush = { consecutiveLosses: 0, cooldownUntil: now + 3600e3, dayPnlSol: 0, day: '2026-11-29' };
+    const riskBefore = JSON.stringify(state.risk);
+    const list = [{ id: 'u1', strategy: 'fresh', validUntil: '2026-11-29T17:10:57Z' }, { id: 'old', strategy: 'flush', validUntil: '2026-11-29T15:00:00Z' }];
+    desk.applyManualUnlocks(now, list);
+    assert.equal(state.strategyRisk.fresh.cooldownUntil, 0);
+    assert.equal(state.strategyRisk.fresh.consecutiveLosses, 0);
+    assert.equal(state.strategyRisk.fresh.dayPnlSol, -0.13);           // results stay
+    assert.equal(state.strategyRisk.flush.cooldownUntil, now + 3600e3); // expired unlock ignored, other strategy untouched
+    assert.equal(JSON.stringify(state.risk), riskBefore);               // shared limits untouched
+    assert.equal(state.manualUnlocks.filter((u) => u.id === 'u1' || u.id === 'old').length, 1);
+    assert.ok(state.chat.some((m) => /Manual unlock by the user: fresh/.test(m.text)));
+    state.strategyRisk.fresh.cooldownUntil = now + 3600e3;               // a later real pause stays in force
+    desk.applyManualUnlocks(now + 1000, list);
+    assert.equal(state.strategyRisk.fresh.cooldownUntil, now + 3600e3);
+    assert.equal(state.manualUnlocks.filter((u) => u.id === 'u1').length, 1);
+  });
+});

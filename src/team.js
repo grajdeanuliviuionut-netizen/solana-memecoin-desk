@@ -60,6 +60,24 @@ class Desk {
       };
     }
     if (this.pendingTestStart) this.startTest(Date.now());
+    this.applyManualUnlocks(Date.now());
+  }
+
+  // One-shot, auditable manual unlock of a strategy's loss-streak pause (CONFIG.manualUnlocks).
+  applyManualUnlocks(now, list = CONFIG.manualUnlocks || []) {
+    const s = this.state;
+    s.manualUnlocks = s.manualUnlocks || [];
+    for (const u of list) {
+      if (!u || !u.id || !CONFIG.strategies[u.strategy]) continue;
+      if (s.manualUnlocks.some((x) => x.id === u.id)) continue;
+      if (u.validUntil && now > Date.parse(u.validUntil)) continue;
+      const sr = this.stratRisk(u.strategy, now);
+      const before = { consecutiveLosses: sr.consecutiveLosses, cooldownUntil: sr.cooldownUntil ? new Date(sr.cooldownUntil).toISOString() : null };
+      sr.cooldownUntil = 0; sr.consecutiveLosses = 0;
+      s.manualUnlocks.push({ id: u.id, strategy: u.strategy, at: new Date(now).toISOString(), before, note: u.note || '' });
+      this.say('CHIEF', `Manual unlock by the user: ${u.strategy} loss-streak pause lifted (was paused until ${before.cooldownUntil || 'not paused'}, loss streak ${before.consecutiveLosses} reset to 0). Shared limits, other strategies and all safety checks unchanged. PAPER only.`,
+        { unlock: u.id, strategy: u.strategy, before }, 'info');
+    }
   }
 
   // ---------- 7-day strategy test ----------

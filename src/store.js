@@ -44,6 +44,7 @@ function freshState() {
     ranges: {},          // mint -> { at, high, low } 24h range for the RANGE strategy (GeckoTerminal hourly candles)
     rangeOwn: {},        // mint -> [[hourStartMs, high, low], ...] own hourly buckets (25 h)
     lastScan: null,
+    manualUnlocks: [],   // one-shot manual strategy unlocks already applied (CONFIG.manualUnlocks)
     lpCache: {},         // pool -> { at, info } LP lock/burn facts (FRESH), 60 s
     lpRejects: { total: 0, notLocked: 0, unverified: 0, last: [] }, // FRESH buys stopped by the LP check
     seq: 0
