@@ -1,2 +1,183 @@
-# solana-memecoin-desk
-Paper trading desk for Solana memecoins with live Jupiter prices
+# solana-memecoin-desk — PAPER trading desk (live Solana data, 10-agent team)
+
+**What this is, in plain English:** a bot that watches real Solana memecoin markets all day and *pretends* to trade with a 2.0 SOL paper wallet. Prices, liquidity and trading costs all come from the live market (GeckoTerminal, DexScreener, RugCheck, Jupiter), so the paper results reflect what real trading would have cost. A team of 10 small "agents" each do one job. A **Chief** agent makes the final call on every buy, and any agent can veto. You watch it all on a web dashboard marked **PAPER**.
+
+**What it can never do:** it has **no private key, no wallet, no transaction signing and no swap code**. The only Jupiter endpoint it calls is the *quote* endpoint (`GET /swap/v1/quote`), which says what a swap *would* return. It cannot move real money.
+
+**Strategy, "buy the pullback in a strong trend":** only established memecoins (at least 3 days old, $150k–$3M liquidity, at least $500k of 24-h volume) that are clearly up today. It waits for an 8–20% drop from the 2-hour high, then buys only once buyers come back. It never buys breakouts or fresh launches.
+
+---
+
+## Quick start
+
+Needs **Node.js 18 or newer**.
+
+```bash
+npm install
+npm test          # offline tests (entry rules, exit rules, Chief veto, full paper cycle)
+npm start         # starts the desk; open http://localhost:3000
+```
+
+Environment variables (all optional):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `3000` | Web port. The real port is printed on start. |
+| `STATE_PATH` | `./data/state.json` | Where the paper wallet, trades, watch list and team chat are saved after every change. They are loaded again on start, so a restart loses nothing. |
+| `XAI_API_KEY` | *(unset → AI off)* | Optional. Turns on the Chief's AI second opinion (xAI / Grok). It can only **block** a buy. |
+| `XAI_MODEL` | `grok-4-fast-non-reasoning` | xAI model name used if the key is set. |
+
+### Run on Windows (your PC)
+
+1. Install Node.js LTS from https://nodejs.org (choose the "LTS" Windows installer, then click Next through the installer).
+2. Unzip `solana-memecoin-desk.zip`, for example to `C:\solana-memecoin-desk`.
+3. Open **PowerShell** in that folder (Shift + right-click inside the folder → "Open PowerShell window here") and run:
+   ```powershell
+   npm install
+   npm test
+   npm start
+   ```
+4. Open http://localhost:3000 in your browser. To stop it, press `Ctrl + C` in the PowerShell window.
+5. **Keep it running and restart it automatically after a crash or reboot** (pick one):
+   * **Simple:** double-click `start-windows.bat`. It restarts the bot 10 seconds after any crash. To start it at login, press `Win + R`, type `shell:startup`, and put a shortcut to `start-windows.bat` in the folder that opens.
+   * **pm2:** `npm install -g pm2 pm2-windows-startup`, then `pm2 start server.js --name memecoin-desk`, `pm2 save`, `pm2-startup install`. Stop it with `pm2 stop memecoin-desk`. Logs: `pm2 logs memecoin-desk`.
+6. Optional AI: before `npm start`, run `$env:XAI_API_KEY="your-key"` in the same PowerShell window. Never paste the key into chat or into the code.
+
+### Run on Railway
+
+1. Create a **new, separate** Railway project and deploy this repo (Railway detects Node and runs `npm start`).
+2. Add a **Volume** mounted at `/data`, then set the variable `STATE_PATH=/data/state.json` so the paper wallet survives redeploys.
+3. Railway sets `PORT` itself. Optionally add `XAI_API_KEY`.
+4. Open the generated domain to see the dashboard.
+
+---
+
+## Dashboard and API
+
+* `/`: the dashboard (labelled **PAPER**). It refreshes every 3 s and shows the wallet, open trades with live after-cost P&L, one card per agent, the team chat, today's and all-time stats, the latest performance review, the health of each data source, and the CONFIG.
+* `GET /api/status`: paper balance (from 2 SOL), plus cash, equity and total P&L; the config; watch-list size; last scan times; open trades with live after-cost P&L; the team chat (last 50 messages); each agent's status; and today's and all-time stats (trades, wins, win rate, average % per trade after costs, average % **without the best trade**, total SOL, best and worst trade, count of each exit reason). Also: whether buying is allowed and why, the REVIEW NEEDED flag, recent Chief decisions, veto counts, AI usage and source health.
+* `GET /api/trades.csv`: every closed trade with coin, mint, opened/closed UTC, minutes held, entry and exit SOL, fees, P&L in SOL and %, exit reason, round-trip cost %, all entry numbers, and which agents approved or vetoed.
+* `GET /api/reviews`: all of the Performance agent's daily reviews.
+* `GET /health`: a liveness check.
+
+---
+
+## The agent team (10 agents)
+
+A buy needs an **approve** from every required agent: **TREND, BOUNCE, RISK, SAFETY and COST**. Any one of them can veto with a reason, and the Chief then has the final say. Agents report in the order cheapest-first. Once one vetoes, the Chief stops asking, so no API calls are wasted. Every report is a team-chat message with who, what, numbers and decision.
+
+| Agent | Job | Inputs | Can approve / veto |
+|---|---|---|---|
+| **CHIEF** (Chief) | Receives every report and makes the final decision on each buy: approves only if all required agents approved. Re-checks the risk limits right before booking. Optional AI second opinion (see below). | All agents' reports; xAI (optional) | Final approve or veto on every buy. The AI part can only **block**. |
+| **SCOUT** (Scout / discovery) | Every 10 min reads GeckoTerminal trending pools and the top 5 pages of pools by 24-h volume, waiting 2.5 s between calls. Takes each pool's base-token mint and skips SOL, USDC, USDT and liquid-staking tokens. Refreshes "last seen" for coins seen again, drops coins unseen for 6 h, and caps the list at 200. | GeckoTerminal | No vote. Decides which coins are watched. |
+| **MARKET** (Market Data) | Every 60 s queries DexScreener for all watched mints, 30 per call. Per mint it keeps the SOL-quoted pair with the highest `liquidity.usd`: price in SOL, liquidity, volume m5/h1/h24, txns m5/h1, price change m5/h1/h6/h24 and pair age. Records its **own** price sample once a minute and keeps 3 h of history. Optionally backfills history (see `historyBackfill`). | DexScreener (+ GeckoTerminal candles) | No vote. Supplies the data everyone uses. |
+| **TREND** (Trend Analyst) | Universe: liquidity $150k–$3M, age ≥ 3 days, 24-h volume ≥ $500k. Strong trend: h24 ≥ +15%, h6 ≥ 0%, and price above its price 3 h ago (from its own history). | Market data, price history | **Approve/veto** (required) |
+| **BOUNCE** (Pullback & Bounce Detector) | Pullback: price 8–20% below its 2-h high, h1 between −15% and −4%. Bounce: m5 ≥ +0.5%, 5-min buys ≥ 1.3× sells, 5-min volume ≥ $2,000, price ≥ 1.5% above its 15-min low. | Market data, price history | **Approve/veto** (required) |
+| **RISK** (Risk Manager) | Coin hygiene: not traded in the last 12 h, and no buys for 3 days after a stop loss on the coin. Account limits: max 3 open trades and 0.3 SOL in trades; daily loss stop at −0.2 SOL (UTC day); 3-hour pause after 3 losses in a row; balance under 1.5 SOL means stop buying and show **REVIEW NEEDED**. | Paper wallet, trade history | **Approve/veto** (required) |
+| **SAFETY** (Safety Officer) | RugCheck report: rejects if the mint or freeze authority isn't revoked, the token is flagged rugged, or the top 10 holders own more than 35%. A missing report is also a veto. Results are cached for 30 min. | RugCheck | **Approve/veto** (required) |
+| **COST** (Cost Checker) | Gets a Jupiter quote for buying with 0.1 SOL, then a quote for selling those tokens straight back. Vetoes if the round trip loses more than 1.2%. | Jupiter quote API | **Approve/veto** (required) |
+| **EXECUTOR** (Paper Executor & Exit Monitor) | Books the paper buy at the Cost Checker's real quote (entry = tokens the 0.1 SOL quote gives, plus a 0.0001 SOL fee). Every 15 s it gets a **fresh** Jupiter sell quote for each open trade and computes after-cost P&L = (SOL from sell quote − fees − 0.1) / 0.1. It then applies the exits and books the paper sell. | Jupiter quote API, open trades | No vote on buys. Decides exits strictly by the exit rules. |
+| **PERFORMANCE** (Performance Reviewer) | Once per UTC day (at the day rollover) reviews the closed trades and writes plain-English notes, with numbers, on which rules and exits helped or hurt (exit reasons, cost, pullback depth, trend strength, bounce strength, liquidity, dependence on the best trade). | Closed trades, veto counts | Neither. It **only suggests** and never changes the CONFIG. |
+
+**AI (optional, Chief only):** if `XAI_API_KEY` is set, the Chief sends the candidate's numbers to xAI after all the rules have approved. The AI can answer only ALLOW or BLOCK. There is a daily cap of 100 calls and a 15 s timeout. If the AI fails, is slow, gives an unreadable answer or hits the cap, the fixed rules decide. The AI can never force a buy, change the size or change the stops.
+
+---
+
+## Exits (all on after-cost P&L from a fresh Jupiter sell quote)
+
+Checked in this order every 15 s:
+1. **QUOTE_FAILED**: 6 failed sell quotes in a row, so it closes at the last good quote (and logs it).
+2. **TAKE_PROFIT**: P&L ≥ +7%.
+3. **STOP_LOSS**: P&L ≤ −5%. The coin is then skipped for 3 days.
+4. **PROFIT_LOCK**: once +4% has been reached, it never closes below +1% (it sells when P&L falls to +1%).
+5. **TIME_LIMIT**: held 90 min.
+6. **BOUNCE_FAILED**: after 45 min, if P&L is below +1%.
+
+The paper sell is booked at the quoted SOL amount, so a quote that gaps through a level is booked at the worse price, just as real trading would be.
+
+## Paper wallet accounting
+
+* **Balance** = 2.0 SOL + the P&L of all closed trades (after quotes and fees). This is the "paper balance" used for REVIEW NEEDED.
+* **Equity** = balance − SOL locked in open trades − their buy fees + the live sell-quote value of open trades − their sell fees.
+* Each trade pays 0.0001 SOL network fee on the buy and 0.0001 SOL on the sell.
+* Daily figures reset at 00:00 UTC.
+
+---
+
+## Every setting (`src/config.js`, the single CONFIG object)
+
+Rules change **only** by editing this file and restarting. The bot never changes them itself.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `paper.startBalanceSol` | 2.0 | Paper wallet start |
+| `paper.tradeSizeSol` | 0.1 | SOL per paper buy |
+| `paper.networkFeeSolPerSwap` | 0.0001 | Fee added per simulated swap (buy and sell) |
+| `schedule.discoveryEveryMs` | 600000 | Scout every 10 min |
+| `schedule.marketEveryMs` | 60000 | Market Data + entry scan every 60 s |
+| `schedule.markEveryMs` | 15000 | Fresh sell quote per open trade every 15 s |
+| `schedule.reviewCheckEveryMs` | 60000 | UTC day-rollover check (daily review + reset) |
+| `http.timeoutMs` | 10000 | Shared fetch helper timeout |
+| `http.retries` | 1 | Retry once on failure |
+| `http.retryDelayMs` | 1000 | Wait before the retry |
+| `http.backoff429Ms` | 60000 | Back-off per host after HTTP 429 |
+| `http.hostGapMs` | gecko 2500, dexscreener 250, rugcheck 1000, jupiter 250 | Minimum gap between calls per host |
+| `discovery.trendingUrl` | GeckoTerminal trending_pools 24h | Discovery source 1 |
+| `discovery.poolsUrl` / `poolsPages` | top pools by h24 volume / 5 | Discovery source 2 (pages 1..5) |
+| `discovery.maxWatchlist` | 200 | Watch-list cap |
+| `discovery.dropAfterMs` | 21600000 | Drop coins unseen for 6 h |
+| `discovery.skipMints` | SOL, USDC, USDT, major LSTs, PYUSD, USD1 | Never watched |
+| `discovery.skipSymbolPattern` | stables, wrapped ETH/BTC, `xxxSOL` | Symbol safety net for stables/wrapped majors/LSTs |
+| `market.dexscreenerUrl` / `batchSize` | tokens/v1/solana / 30 | Market data source, mints per call |
+| `market.historyKeepMs` | 3 h 10 min | Own price-history length |
+| `market.minSampleGapMs` | 50000 | At most one own sample per minute |
+| `historyBackfill.enabled` | true | Fill missing 3-h history from GeckoTerminal 1-min candles (SOL-priced) for coins already passing universe + h24/h6 |
+| `historyBackfill.maxPerTick` | 4 | Backfill calls per market tick |
+| `entry.minLiquidityUsd` / `maxLiquidityUsd` | 150000 / 3000000 | Universe: pool liquidity |
+| `entry.minAgeDays` | 3 | Universe: pair age |
+| `entry.minVolume24hUsd` | 500000 | Universe: 24-h volume |
+| `entry.minH24Pct` / `minH6Pct` | 15 / 0 | Strong trend |
+| `entry.requireAbovePrice3hAgo` | true | Price above its price 3 h ago |
+| `entry.trendLookbackMin` / `lookbackToleranceMin` | 180 / 10 | "3 h ago" sample, ±10 min |
+| `entry.pullbackMinPct` / `pullbackMaxPct` | 8 / 20 | Below 2-h high |
+| `entry.highWindowMin` / `minHistoryForHighMin` | 120 / 110 | 2-h high window; history needed |
+| `entry.h1MinPct` / `h1MaxPct` | −15 / −4 | h1 range |
+| `entry.minM5Pct` | 0.5 | Bounce: m5 |
+| `entry.minBuySellRatio5m` | 1.3 | Bounce: 5-min buys ÷ sells |
+| `entry.minVolume5mUsd` | 2000 | Bounce: 5-min volume |
+| `entry.minAboveLow15mPct` / `lowWindowMin` | 1.5 / 15 | Bounce: above 15-min low |
+| `entry.retradeCooldownHours` | 12 | Hygiene |
+| `entry.stopLossCooldownDays` | 3 | Hygiene |
+| `safety.requireMintRevoked` / `requireFreezeRevoked` / `rejectRugged` | true / true / true | RugCheck rules |
+| `safety.maxTop10HolderPct` | 35 | RugCheck top-10 holders |
+| `safety.cacheMinutes` | 30 | RugCheck cache |
+| `cost.slippageBps` | 150 | Jupiter quote slippage |
+| `cost.maxRoundTripPct` | 1.2 | Max quote round-trip cost |
+| `cost.includeNetworkFeesInRoundTrip` | false | Gate on quotes only (fees are still charged on every trade) |
+| `exits.takeProfitPct` / `stopLossPct` | 7 / −5 | After-cost exits |
+| `exits.lockArmPct` / `lockFloorPct` | 4 / 1 | Profit lock |
+| `exits.bounceCheckMin` / `bounceMinPct` | 45 / 1 | Failed-bounce exit |
+| `exits.maxHoldMin` | 90 | Hard time limit |
+| `exits.maxQuoteFailures` | 6 | Close at last good quote |
+| `risk.maxOpenTrades` / `maxSolInTrades` | 3 / 0.3 | Exposure |
+| `risk.dailyLossLimitSol` | −0.2 | Daily stop (UTC) |
+| `risk.maxConsecutiveLosses` / `lossStreakPauseHours` | 3 / 3 | Loss-streak pause |
+| `risk.reviewBalanceSol` | 1.5 | REVIEW NEEDED level |
+| `ai.enabled` | true only if `XAI_API_KEY` is set | Chief AI second opinion (block-only) |
+| `ai.model` | `XAI_MODEL` or `grok-4-fast-non-reasoning` | xAI model |
+| `ai.dailyCallCap` / `timeoutMs` | 100 / 15000 | AI limits |
+| `review.minBucketTrades` | 5 | Minimum trades per group before the reviewer suggests anything |
+| `team.chatKeep` / `chatShow` | 500 / 50 | Team-chat messages stored / shown |
+
+## Reliability
+
+* One shared fetch helper (`src/http.js`): 10 s timeout, retries once, backs off 60 s per host on HTTP 429, never throws. A failing source shows up as an error on that agent's card and on the source table. It never crashes the bot.
+* Missing data always means **no buy**, never a guess.
+* State is written atomically (temp file + rename) after every change.
+* No `Math.random` anywhere.
+
+## Notes and honest limits
+
+* Paper fills use the quote at decision time. A real swap lands a few seconds later and can fill worse, especially in fast moves. Treat paper results as an upper bound.
+* At startup, a coin needs ~3 h of price history before TREND can confirm "above price 3 h ago". `historyBackfill` fills it from real GeckoTerminal 1-minute candles for coins that already pass the other trend checks. Set `historyBackfill.enabled: false` to use only the bot's own samples.
+* RugCheck's top-10 holders can include liquidity-pool accounts, so the 35% rule is strict on some coins. This is by design.
