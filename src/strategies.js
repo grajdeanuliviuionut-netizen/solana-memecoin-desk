@@ -249,7 +249,52 @@ function testDay(test, now) {
   return { day: Math.min(days, Math.floor(elapsed) + 1), of: days, elapsedDays: r2(elapsed), complete: elapsed >= days, label: elapsed >= days ? `test complete (${days} days)` : `day ${Math.floor(elapsed) + 1} of ${days}` };
 }
 
+// ---------- FRESH: LP locked / burned ----------
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function encodeBase58(buf) {
+  let n = BigInt('0x' + (Buffer.from(buf).toString('hex') || '0'));
+  let out = '';
+  while (n > 0n) { out = B58[Number(n % 58n)] + out; n /= 58n; }
+  for (const b of buf) { if (b === 0) out = '1' + out; else break; }
+  return out;
+}
+
+// RugCheck: the market whose pubkey is our pool
+function lpFromRugcheck(report, poolAddress) {
+  const list = report && Array.isArray(report.lpMarkets) ? report.lpMarkets : null;
+  if (!list || !poolAddress) return null;
+  const mk = list.find((x) => x.pubkey === poolAddress);
+  if (!mk || typeof mk.lpLockedPct !== 'number') return null;
+  return { lockedPct: mk.lpLockedPct, source: 'rugcheck', poolType: mk.marketType || 'unknown' };
+}
+
+// PumpSwap pool account (Anchor): 8 disc, u8 bump, u16 index, creator(32) @11, base_mint @43, quote_mint @75,
+// lp_mint @107, pool_base_token_account @139, pool_quote_token_account @171, lp_supply u64 @203
+function parsePumpSwapPool(data) {
+  const d = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'base64');
+  if (d.length < 211) return null;
+  return { creator: encodeBase58(d.subarray(11, 43)), baseMint: encodeBase58(d.subarray(43, 75)), quoteMint: encodeBase58(d.subarray(75, 107)),
+    lpMint: encodeBase58(d.subarray(107, 139)), lpSupply: d.readBigUInt64LE(203).toString() };
+}
+
+// share of the LP that no longer exists (burned): pool.lp_supply vs the LP mint's current supply
+function burnedPct(poolLpSupplyRaw, mintSupplyRaw) {
+  const pool = BigInt(String(poolLpSupplyRaw)); const sup = BigInt(String(mintSupplyRaw));
+  if (pool <= 0n) return null;
+  const burned = pool > sup ? pool - sup : 0n;
+  return Number((burned * 1000000n) / pool) / 10000;
+}
+
+// info = { lockedPct, source, poolType } or { unverified: reason }
+function checkLpLock(info, cfg) {
+  if (!info || info.unverified) return { pass: false, kind: 'unverified', reason: `LP lock/burn could not be verified (${(info && info.unverified) || 'no data'}) – strict: no buy`, numbers: { lpSource: info && info.source, poolType: info && info.poolType } };
+  const numbers = { lpLockedOrBurnedPct: r2(info.lockedPct), lpSource: info.source, poolType: info.poolType };
+  if (!(info.lockedPct >= cfg.minLockedOrBurnedPct)) return { pass: false, kind: 'not_locked', reason: `only ${r2(info.lockedPct)}% of the LP is locked/burned (< ${cfg.minLockedOrBurnedPct}%, ${info.poolType}, ${info.source})`, numbers };
+  return { pass: true, kind: 'ok', reason: `${r2(info.lockedPct)}% of the LP locked/burned (${info.poolType}, ${info.source})`, numbers };
+}
+
 module.exports = {
+  encodeBase58, lpFromRugcheck, parsePumpSwapPool, burnedPct, checkLpLock,
   TEST_STRATEGIES, strategyOf, biggestDrop, checkFlush, rangeFromCandles, lastTwoCandles, candleTurnsUp, checkRange,
   checkFresh, freshFromGtPool, tradePnl, restLegPct, splitRaw, decideExitFlush, decideExitRange, decideExitFresh,
   checkStrategyCooldown, bookStrategyLoss, inTest, testDay

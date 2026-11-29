@@ -123,4 +123,4 @@ function rugcheckErrorText(res) {
   return [res.error, body].filter(Boolean).join(' – ') || 'RugCheck failed';
 }
 
-module.exports = { fetchSafetyFromRpc, rugcheckErrorText, rpcUrl, isOnCurve: require('./oncurve').isOnCurve };
+module.exports = { fetchSafetyFromRpc, rugcheckErrorText, rpcUrl, rpcCall, isOnCurve: require('./oncurve').isOnCurve };

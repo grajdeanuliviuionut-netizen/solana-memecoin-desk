@@ -186,7 +186,12 @@ function slimRugcheckReport(d, cfg) {
       if (pools.has(a)) keepPools.push(a);
     }
   }
-  return { mintAuthority: d.mintAuthority || null, freezeAuthority: d.freezeAuthority || null, rugged: Boolean(d.rugged), score: d.score, score_normalised: d.score_normalised,
+  // LP lock / burn facts per market (used by the FRESH strategy's LP check)
+  const lpMarkets = (Array.isArray(d.markets) ? d.markets : []).filter((mk) => mk && mk.pubkey).slice(0, 12).map((mk) => ({
+    pubkey: mk.pubkey, marketType: mk.marketType || null,
+    lpLockedPct: mk.lp && typeof mk.lp.lpLockedPct === 'number' ? mk.lp.lpLockedPct : null,
+    lpTotalSupply: mk.lp && mk.lp.lpTotalSupply != null ? Number(mk.lp.lpTotalSupply) : null }));
+  return { mintAuthority: d.mintAuthority || null, freezeAuthority: d.freezeAuthority || null, rugged: Boolean(d.rugged), score: d.score, score_normalised: d.score_normalised, lpMarkets,
     topHolders: holders, knownAccounts: keepKnown, poolAddresses: keepPools };
 }
 
