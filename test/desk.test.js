@@ -324,13 +324,13 @@ test('re-quote: a failed second quote cancels the buy; more tokens is fine', asy
 test('changed universe/trend/pullback/bounce thresholds use the new CONFIG numbers', () => {
   const h = makeHistory();
   const e = CONFIG.entry;
-  assert.equal(e.minLiquidityUsd, 60000);
-  assert.equal(e.minAgeDays, 1);
+  assert.equal(e.minLiquidityUsd, 80000);
+  assert.equal(e.minAgeDays, 3);
   assert.equal(e.minVolume24hUsd, 150000);
   assert.equal(e.minH24Pct, 5);
   assert.equal(e.requireAbovePrice3hAgo, false);
-  // 1-day-old, $80k liq, $200k volume, h24 +6% now passes universe + trend (no 3h-ago rule)
-  const m = { ...goodMarket(), liquidityUsd: 80000, volume24h: 200000, h24: 6, h6: 1, pairCreatedAt: NOW - 1.1 * 24 * 60 * MIN };
+  // 3-day-old, $80k liq, $200k volume, h24 +6% passes universe + trend (no 3h-ago rule)
+  const m = { ...goodMarket(), liquidityUsd: 80000, volume24h: 200000, h24: 6, h6: 1, pairCreatedAt: NOW - 3.1 * 24 * 60 * MIN };
   assert.equal(R.checkUniverse(m, e, NOW).pass, true);
   assert.equal(R.checkTrend(m, [], e, NOW).pass, true, 'trend must pass without a 3h price sample');
   assert.match(R.checkUniverse({ ...m, liquidityUsd: 50000 }, e, NOW).reason, /liquidity/);
@@ -615,10 +615,12 @@ test('TUNER steps honour floors and ceilings and never touch the cost cap, risk 
     overrides = step.overrides;
   }
   tuner.applyOverrides(CONFIG.entry, overrides, knobs);
-  assert.equal(CONFIG.entry.minLiquidityUsd, 40000);
-  assert.equal(CONFIG.entry.minVolume24hUsd, 75000);
-  assert.equal(CONFIG.entry.pullbackMinPct, 3);
-  assert.equal(CONFIG.entry.minBuySellRatio5m, 1.05);
+  assert.equal(CONFIG.entry.minLiquidityUsd, 80000);   // cycle 2 floors = base rules
+  assert.equal(CONFIG.entry.minVolume24hUsd, 150000);
+  assert.equal(CONFIG.entry.pullbackMinPct, 4);
+  assert.equal(CONFIG.entry.minM5Pct, 0.3);
+  assert.equal(CONFIG.entry.minBuySellRatio5m, 1.15);
+  assert.equal(CONFIG.entry.minVolume5mUsd, 400);
   assert.equal(CONFIG.cost.maxRoundTripPct, 0.8);
   assert.equal(CONFIG.paper.tradeSizeSol, 0.1);
   assert.equal(CONFIG.risk.maxOpenTrades, 3);
@@ -643,6 +645,7 @@ test('TUNER agent writes old → new in the team chat and reapplies overrides on
   const snap = tuner.snapshot(CONFIG.entry, CONFIG.tuner.knobs);
   try {
     const state = store.freshState();
+    CONFIG.entry.minLiquidityUsd = 100000; // above the floor, so there is room to loosen
     const beforeLiq = CONFIG.entry.minLiquidityUsd;
     const desk = new Desk(state);
     desk.runTuner(state.test.startedAt + 4 * 60 * MIN); // no buys in the 4 h since the test started → loosen

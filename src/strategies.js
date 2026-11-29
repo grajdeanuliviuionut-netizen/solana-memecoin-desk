@@ -65,6 +65,8 @@ function checkFlush(m, history, cfg, now) {
   if (!isNum(aboveLowPct)) return { pass: false, stage: 'trigger', reason: 'low of the drop missing', numbers };
   if (aboveLowPct < cfg.minAboveLowPct) return { pass: false, stage: 'trigger', reason: `only ${r2(aboveLowPct)}% above the low (< ${cfg.minAboveLowPct}%)`, numbers };
   if (aboveLowPct > cfg.maxAboveLowPct) return { pass: false, stage: 'trigger', reason: `${r2(aboveLowPct)}% above the low (> ${cfg.maxAboveLowPct}%: rebound already happened)`, numbers };
+  numbers.m5 = m.m5;
+  if (cfg.requireM5Up && !(isNum(m.m5) && m.m5 > 0)) return { pass: false, stage: 'trigger', reason: `last 5 min ${isNum(m.m5) ? r2(m.m5) + '%' : 'missing'} (needs > 0)`, numbers };
   return { pass: true, stage: 'signal', reason: `flush: -${r2(dropPct)}% in ${cfg.dropWindowMin} min on ${r2(volMult)}x volume, buys/sells ${showRatio(ratio)}x, +${r2(aboveLowPct)}% off the low`, numbers };
 }
 
@@ -182,6 +184,9 @@ function decideExitFlush(trade, pnlPct, cfg, now, maxQuoteFailures) {
   if ((trade.quoteFailures || 0) >= maxQuoteFailures) return { exit: true, reason: 'QUOTE_FAILED', note: `${trade.quoteFailures} sell quotes failed in a row – closing at last good quote` };
   if (!isNum(pnlPct)) return { exit: false, reason: null };
   if (pnlPct >= cfg.takeProfitPct) return { exit: true, reason: 'TAKE_PROFIT', note: `P&L ${r2(pnlPct)}% >= +${cfg.takeProfitPct}%` };
+  if (isNum(cfg.lockArmPct) && isNum(trade.peakPnlPct) && trade.peakPnlPct >= cfg.lockArmPct && pnlPct <= cfg.lockFloorPct) {
+    return { exit: true, reason: 'PROFIT_LOCK', note: `peak +${r2(trade.peakPnlPct)}% (>= +${cfg.lockArmPct}%), now ${r2(pnlPct)}% <= +${cfg.lockFloorPct}%` };
+  }
   if (pnlPct <= cfg.stopLossPct) return { exit: true, reason: 'STOP_LOSS', note: `P&L ${r2(pnlPct)}% <= ${cfg.stopLossPct}%` };
   if (heldMin >= cfg.maxHoldMin) return { exit: true, reason: 'TIME_LIMIT', note: `held ${r2(heldMin)} min >= ${cfg.maxHoldMin} min` };
   if (heldMin >= cfg.notUpCheckMin && pnlPct <= 0) return { exit: true, reason: 'NOT_UP', note: `held ${r2(heldMin)} min, P&L ${r2(pnlPct)}% <= 0%` };
@@ -259,6 +264,53 @@ function encodeBase58(buf) {
   return out;
 }
 
+// ---------- canonical PumpSwap pool of a pump.fun graduate (pure; no keys, only address math) ----------
+function findPda(seeds, programId) {
+  const crypto = require('crypto');
+  const { isOnCurve, decodeBase58 } = require('./oncurve');
+  const prog = Buffer.from(decodeBase58(programId));
+  for (let bump = 255; bump >= 0; bump--) {
+    const h = crypto.createHash('sha256');
+    for (const sd of seeds) h.update(sd);
+    h.update(Buffer.from([bump])); h.update(prog); h.update(Buffer.from('ProgramDerivedAddress'));
+    const addr = encodeBase58(h.digest());
+    if (!isOnCurve(addr)) return addr;
+  }
+  return null;
+}
+
+function canonicalPumpSwapPool(mint, cc, lc, solMint) {
+  if (!cc || !cc.enabled || typeof mint !== 'string' || !mint.endsWith(cc.mintSuffix || 'pump')) return null;
+  const { decodeBase58 } = require('./oncurve');
+  const m = decodeBase58(mint); if (!m || m.length !== 32) return null;
+  const creator = findPda([Buffer.from('pool-authority'), Buffer.from(m)], cc.pumpProgram);
+  if (!creator) return null;
+  const pool = findPda([Buffer.from('pool'), Buffer.alloc(2), Buffer.from(decodeBase58(creator)), Buffer.from(m), Buffer.from(decodeBase58(solMint))], lc.pumpSwapProgram);
+  return pool ? { pool, creator } : null;
+}
+
+// Every hop of a Jupiter quote goes through this one pool
+function quoteOnlyVia(quote, pool) {
+  const plan = quote && Array.isArray(quote.routePlan) ? quote.routePlan : null;
+  return Boolean(plan && plan.length && plan.every((r) => r && r.swapInfo && r.swapInfo.ammKey === pool));
+}
+
+// GT pool -> the non-SOL mint it trades (base or quote), or null
+function freshMintFromGtPool(pool, now, cfg, solMint) {
+  const a = pool && pool.attributes; if (!a) return null;
+  const id = (side) => { const d = pool.relationships && pool.relationships[side] && pool.relationships[side].data; return d && d.id && d.id.startsWith('solana_') ? d.id.slice(7) : null; };
+  const base = id('base_token'); const quote = id('quote_token');
+  let mint = null; let symIdx = 0;
+  if (base && quote === solMint) mint = base; else if (quote && base === solMint) { mint = quote; symIdx = 1; }
+  if (!mint) return null;
+  const created = Date.parse(a.pool_created_at);
+  if (!isNum(created)) return null;
+  const ageMin = (now - created) / MIN;
+  if (ageMin < 0 || ageMin > cfg.maxPoolAgeMin) return null;
+  const dex = pool.relationships && pool.relationships.dex && pool.relationships.dex.data ? pool.relationships.dex.data.id : null;
+  return { mint, gtPool: a.address, dex, symbol: String(a.name || '').split(' / ')[symIdx].trim(), gtPoolCreatedAt: created, gtReserveUsd: Number(a.reserve_in_usd) || 0 };
+}
+
 // RugCheck: the market whose pubkey is our pool
 function lpFromRugcheck(report, poolAddress) {
   const list = report && Array.isArray(report.lpMarkets) ? report.lpMarkets : null;
@@ -294,6 +346,7 @@ function checkLpLock(info, cfg) {
 }
 
 module.exports = {
+  findPda, canonicalPumpSwapPool, quoteOnlyVia, freshMintFromGtPool,
   encodeBase58, lpFromRugcheck, parsePumpSwapPool, burnedPct, checkLpLock,
   TEST_STRATEGIES, strategyOf, biggestDrop, checkFlush, rangeFromCandles, lastTwoCandles, candleTurnsUp, checkRange,
   checkFresh, freshFromGtPool, tradePnl, restLegPct, splitRaw, decideExitFlush, decideExitRange, decideExitFresh,

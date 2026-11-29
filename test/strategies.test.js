@@ -302,8 +302,8 @@ test('signals: entry-rule passes are counted per strategy (scan passes + new epi
     state.history[mintR] = h;
     state.market[mintR] = { mint: mintR, symbol: 'RNG', priceNative: 1.012, liquidityUsd: 2.5e6, m5: 0.5, volume24h: 5e6, pairCreatedAt: now - 30 * 86400000, pairAddress: 'P1' };
     state.ranges[mintR] = { at: now, high: 1.10, low: 1.0 };
-    state.freshWatch[mintF] = { mint: mintF, poolCreatedAt: now - 12 * MIN };
-    state.market[mintF] = { mint: mintF, symbol: 'FRS', priceNative: 1e-6, liquidityUsd: 45000, pairCreatedAt: now - 12 * MIN, buys1h: 140, sells1h: 80 };
+    state.freshWatch[mintF] = { mint: mintF, poolCreatedAt: now - 12 * MIN, pinned: true, pool: 'PoolF1' };
+    state.market[mintF] = { mint: mintF, symbol: 'FRS', priceNative: 1e-6, liquidityUsd: 45000, pairCreatedAt: now - 12 * MIN, buys1h: 190, sells1h: 80, pairAddress: 'PoolF1' };
     state.risk.dayPnlSol = -0.5; // shared daily stop: signals are still counted, no buys
     await desk.scanForEntries();
     await desk.scanForEntries();
@@ -333,25 +333,38 @@ test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, n
     assert.equal(CONFIG.strategies.flush.minDropPct, 12);
     assert.ok(state.chat.some((m) => /\[flush\] No change/.test(m.text)));
     for (let i = 0; i < 30; i++) desk.runTuner(t0 + (4 + i) * 60 * MIN);
-    assert.equal(CONFIG.strategies.flush.minDropPct, 10);
-    assert.equal(CONFIG.strategies.flush.heavyVolumeMultiple, 1.5);
-    assert.equal(CONFIG.strategies.range.bottomZonePct, 30);
-    assert.equal(CONFIG.strategies.range.minLiquidityUsd, 750000);
+    assert.equal(CONFIG.strategies.flush.minDropPct, 12);           // cycle 2: flush floors = written rules
+    assert.equal(CONFIG.strategies.flush.heavyVolumeMultiple, 2);
+    assert.equal(CONFIG.strategies.flush.minBuySellRatio5m, 1.2);
+    assert.equal(CONFIG.strategies.flush.minAboveLowPct, 1);
+    assert.equal(CONFIG.strategies.flush.minLiquidityUsd, 100000);
+    assert.equal(CONFIG.strategies.range.bottomZonePct, 20);       // cycle 2: can't loosen past the official rules
+    assert.equal(CONFIG.strategies.range.minRangeWidthPct, 3);
+    assert.equal(CONFIG.strategies.range.minLiquidityUsd, 1000000);
     assert.equal(CONFIG.strategies.fresh.minTxns, 100);
-    assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 25000);
-    assert.equal(CONFIG.entry.minLiquidityUsd, 40000);
+    assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 30000);
+    assert.equal(CONFIG.entry.minLiquidityUsd, 80000);
     assert.equal(CONFIG.strategies.range.maxRoundTripPct, 0.5);
     assert.equal(CONFIG.strategies.fresh.sizeSol, 0.05);
     assert.equal(CONFIG.risk.maxOpenTrades, 3);
-    assert.ok(state.chat.some((m) => /\[range\] Loosened one step: .*bottomZonePct 20 → 22.5/.test(m.text)));
-    assert.equal(state.tuner.byStrategy.flush.overrides.minDropPct, 10);
+    assert.ok(state.chat.some((m) => /\[fresh\] Loosened one step: .*minTxns 150 → 125/.test(m.text)));
+    assert.equal(state.tuner.byStrategy.fresh.overrides.minTxns, 100);
     // restart re-applies each strategy's overrides
     const saved = JSON.parse(JSON.stringify(state.tuner));
     for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
     const s2 = store.freshState(); s2.tuner = saved; s2.test = state.test;
     new Desk(s2);
-    assert.equal(CONFIG.strategies.flush.minDropPct, 10);
     assert.equal(CONFIG.strategies.fresh.minTxns, 100);
+    // saved overrides below the new floors are clamped up on restart (e.g. the old loosened range / flush values)
+    for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
+    const s3 = store.freshState(); s3.test = state.test;
+    s3.tuner.byStrategy = { range: { overrides: { bottomZonePct: 22.5, minRangeWidthPct: 2.5, minLiquidityUsd: 900000 } }, flush: { overrides: { minDropPct: 11, heavyVolumeMultiple: 1.75, minBuySellRatio5m: 1.15, minAboveLowPct: 0.75, minLiquidityUsd: 90000 } } };
+    s3.tuner.overrides = { minLiquidityUsd: 40000, minVolume24hUsd: 75000, pullbackMinPct: 3, minM5Pct: 0.15, minBuySellRatio5m: 1.05, minVolume5mUsd: 200 };
+    new Desk(s3);
+    assert.deepEqual([CONFIG.strategies.range.bottomZonePct, CONFIG.strategies.range.minRangeWidthPct, CONFIG.strategies.range.minLiquidityUsd], [20, 3, 1000000]);
+    assert.deepEqual(s3.tuner.byStrategy.range.overrides, { bottomZonePct: 20, minRangeWidthPct: 3, minLiquidityUsd: 1000000 });
+    assert.deepEqual([CONFIG.strategies.flush.minDropPct, CONFIG.strategies.flush.heavyVolumeMultiple, CONFIG.strategies.flush.minBuySellRatio5m, CONFIG.strategies.flush.minAboveLowPct, CONFIG.strategies.flush.minLiquidityUsd], [12, 2, 1.2, 1, 100000]);
+    assert.deepEqual([CONFIG.entry.minLiquidityUsd, CONFIG.entry.minVolume24hUsd, CONFIG.entry.pullbackMinPct, CONFIG.entry.minM5Pct, CONFIG.entry.minBuySellRatio5m, CONFIG.entry.minVolume5mUsd], [80000, 150000, 4, 0.3, 1.15, 400]);
   } finally {
     for (const [p, v] of Object.entries(snapEntry)) tuner.setPath(CONFIG.entry, p, v);
     for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
@@ -563,4 +576,107 @@ test('gate memory: structural safety failures and LP-not-locked pools are skippe
     await desk.chiefConsider({ mint: 'FreshLp', strategy: 'fresh', signal: sig('fresh ok') });
     assert.equal(state.gateMemory.FreshLp.scope, 'fresh');
   }, () => 0.996, { lpPct: () => 0 });
+});
+
+
+test('FLUSH cycle 2: max 3% off the low, last 5 min must be up, profit lock arms at +2.5% and sells at <= +0.5%', () => {
+  const fc = CONFIG.strategies.flush; const now = Date.parse('2026-11-29T19:00:00Z');
+  assert.equal(fc.maxAboveLowPct, 3); assert.equal(fc.minAboveLowPct, 1); assert.equal(fc.requireM5Up, true);
+  const base = { liquidityUsd: 500000, pairCreatedAt: now - 10 * 86400000, h1: -15, volume1h: 100000, volume24h: 600000, buys5m: 30, sells5m: 20 };
+  const hist = []; for (let i = 60; i >= 1; i--) hist.push([now - i * 60e3, i > 30 ? 1.0 : 0.85]);
+  const at = (p, m5) => S.checkFlush(Object.assign({}, base, { priceNative: p, m5 }), hist, fc, now);
+  assert.equal(at(0.87, 0.4).pass, true, at(0.87, 0.4).reason);               // +2.35% off the low, m5 up
+  assert.match(at(0.88, 0.4).reason, /> 3%: rebound already happened/);        // +3.5% off the low
+  assert.match(at(0.87, 0).reason, /last 5 min 0% \(needs > 0\)/);
+  assert.match(at(0.87, null).reason, /last 5 min missing/);
+  const t = { openedAt: now - 10 * 60e3, peakPnlPct: 2.6 };
+  assert.equal(S.decideExitFlush(t, 0.5, fc, now, 6).reason, 'PROFIT_LOCK');
+  assert.equal(S.decideExitFlush(t, 0.6, fc, now, 6).exit, false);
+  assert.equal(S.decideExitFlush({ openedAt: now - 10 * 60e3, peakPnlPct: 2.4 }, 0.2, fc, now, 6).exit, false); // never armed
+  assert.equal(S.decideExitFlush(t, 5.1, fc, now, 6).reason, 'TAKE_PROFIT');
+  assert.equal(S.decideExitFlush(t, -4.2, fc, now, 6).reason, 'PROFIT_LOCK'); // armed lock fires before the stop (both sell)
+  assert.equal(S.decideExitFlush({ openedAt: now - 10 * 60e3, peakPnlPct: 1 }, -4.2, fc, now, 6).reason, 'STOP_LOSS');
+});
+
+test('FRESH cycle 2: canonical PumpSwap pool PDA, quote pinning check, GT parsing of pump mints on either side', () => {
+  const { SOL_MINT } = require('../src/config');
+  const fc = CONFIG.strategies.fresh;
+  // verified on-chain on 2026-11-29: pump.fun graduates and their burned-LP PumpSwap pools
+  assert.deepEqual(S.canonicalPumpSwapPool('6wypr7QfYzmN3aQ7JnCXLgBWCQZDJ2uGGHuw3Kq7pump', fc.canonicalPool, fc.lpCheck, SOL_MINT),
+    { pool: '8GhU9seoX3SkwthDMDz9gLnR8tasbsZjfYcMfXZtyUyL', creator: 'fUS44JXS1me1wiYswbTw9cUDdQFB5vdvavBb7eVy1cW' });
+  assert.equal(S.canonicalPumpSwapPool('ChMSoitxHt2cYCqqJzQ3S5ZzFmNVtkZ4HW5qqDRupump', fc.canonicalPool, fc.lpCheck, SOL_MINT).pool, 'FZsPseBWGkQemi36frSk6iyQKS56sqfK8jDdsb9yxAZ2');
+  assert.equal(S.canonicalPumpSwapPool('2zRLQeZ5VzvAPGHWVqgy1zXHs7JYCRh6XW7opF1ydDDu', fc.canonicalPool, fc.lpCheck, SOL_MINT), null); // not a pump mint
+  assert.equal(S.quoteOnlyVia({ routePlan: [{ swapInfo: { ammKey: 'P' } }] }, 'P'), true);
+  assert.equal(S.quoteOnlyVia({ routePlan: [{ swapInfo: { ammKey: 'P' } }, { swapInfo: { ammKey: 'Q' } }] }, 'P'), false);
+  assert.equal(S.quoteOnlyVia({}, 'P'), false);
+  assert.deepEqual(fc.freshUrls.map((u) => /page=(\d)/.exec(u)[1]), ['1', '2', '3', '4']);
+  assert.ok(fc.freshUrls.every((u) => u.includes('trending_pools') && u.includes('duration=5m')));
+  const now = Date.parse('2026-11-29T19:00:00Z');
+  const gt = (base, quote, ageMin) => ({ attributes: { address: 'GTPOOL', name: 'SOL / ABC', pool_created_at: new Date(now - ageMin * 60e3).toISOString(), reserve_in_usd: '5000' },
+    relationships: { base_token: { data: { id: 'solana_' + base } }, quote_token: { data: { id: 'solana_' + quote } }, dex: { data: { id: 'pumpswap' } } } });
+  const g = S.freshMintFromGtPool(gt(SOL_MINT, 'Xpump', 10), now, fc, SOL_MINT);
+  assert.equal(g.mint, 'Xpump'); assert.equal(g.symbol, 'ABC');
+  assert.equal(S.freshMintFromGtPool(gt('Xpump', SOL_MINT, 45), now, fc, SOL_MINT), null); // older than 30 min
+});
+
+test('FRESH cycle 2: discovery adds only verified canonical graduates; market data, LP check and buy quotes are pinned to that pool', async () => {
+  const { SOL_MINT } = require('../src/config');
+  const fc = CONFIG.strategies.fresh;
+  const MINT = '6wypr7QfYzmN3aQ7JnCXLgBWCQZDJ2uGGHuw3Kq7pump'; const POOL = '8GhU9seoX3SkwthDMDz9gLnR8tasbsZjfYcMfXZtyUyL';
+  const { decodeBase58 } = require('../src/oncurve');
+  const acct = (() => { const d = Buffer.alloc(301); Buffer.from(decodeBase58(MINT)).copy(d, 43); Buffer.from(decodeBase58(SOL_MINT)).copy(d, 75); d.fill(7, 107, 139); d.writeBigUInt64LE(4193388282604n, 203); return d.toString('base64'); })();
+  const now = Date.now();
+  const gtPage = { data: [
+    { attributes: { address: 'SIDEPOOL', name: 'KB / SOL', pool_created_at: new Date(now - 8 * 60e3).toISOString(), reserve_in_usd: '40000' },
+      relationships: { base_token: { data: { id: 'solana_' + MINT } }, quote_token: { data: { id: 'solana_' + SOL_MINT } }, dex: { data: { id: 'meteora-damm-v2' } } } },
+    { attributes: { address: 'HANDPOOL', name: 'HM / SOL', pool_created_at: new Date(now - 8 * 60e3).toISOString(), reserve_in_usd: '40000' },
+      relationships: { base_token: { data: { id: 'solana_HandMadeMint111' } }, quote_token: { data: { id: 'solana_' + SOL_MINT } }, dex: { data: { id: 'pumpswap' } } } }
+  ] };
+  const quotes = [];
+  const rpc = async (init) => {
+    const b = JSON.parse(init.body);
+    const ok = (result) => ({ status: 200, ok: true, json: async () => ({ jsonrpc: '2.0', id: 1, result }) });
+    if (b.method === 'getAccountInfo') return ok(b.params[0] === POOL ? { value: { owner: fc.lpCheck.pumpSwapProgram, data: [acct, 'base64'] } } : { value: null });
+    if (b.method === 'getTokenSupply') return ok({ value: { amount: '0', decimals: 6 } });
+    return ok(null);
+  };
+  const f = async (url, init) => {
+    const u = String(url);
+    if (u.includes('geckoterminal')) return { status: 200, ok: true, json: async () => gtPage };
+    if (u.includes('mainnet-beta')) return rpc(init);
+    if (u.includes('dexscreener.com/tokens')) return { status: 200, ok: true, json: async () => [
+      { pairAddress: 'SIDEPOOL', dexId: 'meteora', baseToken: { address: MINT, symbol: 'KB' }, quoteToken: { address: SOL_MINT }, priceNative: '1', liquidity: { usd: 900000 }, pairCreatedAt: now - 8 * 60e3, txns: { h1: { buys: 500, sells: 100 } } }] };
+    if (u.includes('dex/pairs/solana')) return { status: 200, ok: true, json: async () => ({ pairs: [
+      { pairAddress: POOL, dexId: 'pumpswap', baseToken: { address: MINT, symbol: 'KB' }, quoteToken: { address: SOL_MINT }, priceNative: '0.000001', liquidity: { usd: 60000 }, pairCreatedAt: now - 12 * 60e3, txns: { h1: { buys: 300, sells: 100 } } }] }) };
+    if (u.includes('rugcheck')) return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })), markets: [] }) };
+    if (u.includes('lite-api.jup.ag')) {
+      quotes.push(u);
+      return { status: 200, ok: true, json: async () => ({ outAmount: u.includes('inputMint=So111') ? '1000000' : '49000000', priceImpactPct: '0.001', routePlan: [{ swapInfo: { ammKey: POOL, label: 'Pump.fun Amm' } }] }) };
+    }
+    return { status: 404, ok: false, json: async () => ({}) };
+  };
+  http._resetForTests(); CONFIG.cost.reQuoteDelayMs = 0;
+  const { Desk } = require('../src/team');
+  const real = globalThis.fetch; globalThis.fetch = f;
+  const st = store.freshState();
+  const desk = new Desk(st);
+  try {
+    await desk.runFreshDiscovery(now);
+    assert.deepEqual(Object.keys(st.freshWatch), [MINT]);                       // hand-made non-pump coin skipped
+    assert.equal(st.freshWatch[MINT].pool, POOL); assert.equal(st.freshWatch[MINT].pinned, true);
+    assert.equal(st.freshWatch[MINT].listedVia, 'meteora-damm-v2 side pool');
+    assert.equal(st.freshScout.notPump, 1);
+    assert.equal(st.lpCache[POOL].info.lockedPct, 100);
+    desk.scanForEntries = async () => {}; desk.backfillHistory = async () => {}; desk.fetchRanges = async () => 0;
+    await desk.runMarket();
+    assert.equal(st.market[MINT].pairAddress, POOL);                             // not the deeper Meteora side pool
+    assert.equal(st.market[MINT].liquidityUsd, 60000);
+    assert.equal(st.freshWatch[MINT].poolCreatedAt, now - 12 * 60e3);           // age from the canonical pool
+    const sig = { pass: true, stage: 'signal', reason: 'fresh ok', numbers: {} };
+    const shell = { pass: true, reason: 'ok', numbers: {} };
+    await desk.chiefConsider({ mint: MINT, strategy: 'fresh', signal: sig, universe: shell, trend: shell, pullback: shell, bounce: shell });
+    assert.ok(quotes.length >= 2 && quotes.every((q) => q.includes('dexes=Pump.fun%20Amm')), quotes.join('\n'));
+    const safetyMsg = st.chat.filter((m) => m.from === 'SAFETY' && /LP/.test(m.text)).pop();
+    assert.ok(safetyMsg && /100% of the LP|LP 100|locked\/burned/.test(safetyMsg.text), safetyMsg && safetyMsg.text);
+  } finally { globalThis.fetch = real; http._resetForTests(); }
 });
