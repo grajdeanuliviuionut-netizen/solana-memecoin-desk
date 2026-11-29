@@ -531,3 +531,36 @@ test('LP check: old per-scan counters migrate to the unique-pool shape', async (
     assert.equal(st.rawRejectedChecks, 353); assert.equal(st.uniquePoolsRejected, 0); assert.ok(st.uniqueSince);
   });
 });
+
+test('TUNER: tightens after 3 losing test trades, never loosens a losing or paused strategy', () => {
+  const tuner = require('../src/tuner');
+  const cfg = CONFIG.tuner; const now = Date.parse('2026-11-29T19:00:00Z'); const since = now - 6 * 3600e3;
+  const tr = (pct, h) => ({ openedAt: now - h * 3600e3, closedAt: now - h * 3600e3 + 60e3, pnlPct: pct });
+  assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: [tr(-100, 5), tr(-20, 5), tr(-42, 4.5)] }, now, cfg, since).action, 'tighten');
+  const two = tuner.decideTuner({ openTrades: [], closedTrades: [tr(-0.8, 5), tr(-7.3, 4)] }, now, cfg, since);
+  assert.equal(two.action, 'hold'); assert.match(two.reason, /losing after costs/);
+  assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: [] }, now, cfg, since, { paused: true }).action, 'hold');
+  assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: [] }, now, cfg, since).action, 'loosen');           // starved, not losing: loosen as before
+  assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: [tr(2, 5), tr(1, 4)] }, now, cfg, since).action, 'loosen');
+});
+
+test('gate memory: structural safety failures and LP-not-locked pools are skipped for a while; other vetoes are not', async () => {
+  await withDesk(async ({ desk, state, add }) => {
+    const now = Date.now();
+    add('BigCoin'); add('FreshPool'); add('FreshUnv'); add('Costly');
+    desk.rememberGateFail('BigCoin', 'range', 'top10 46.72% raw, 44.08% without pools (> 35%)', now);
+    desk.rememberGateFail('FreshPool', 'fresh', 'LP check: only 0% of the LP is locked/burned (< 90%, PumpSwap, solana-rpc)', now);
+    desk.rememberGateFail('FreshUnv', 'fresh', 'LP check: LP lock/burn could not be verified (x)', now);
+    desk.rememberGateFail('Costly', 'flush', 'round trip costs 1.2% (> 0.8%)', now);
+    assert.equal(state.gateMemory.BigCoin.scope, 'established');
+    assert.ok(Math.abs(state.gateMemory.BigCoin.until - (now + 360 * 60e3)) < 5);
+    assert.equal(state.gateMemory.FreshPool.scope, 'fresh'); assert.equal(state.gateMemory.FreshPool.pool, 'Pool-FreshPool');
+    assert.ok(Math.abs(state.gateMemory.FreshPool.until - (now + 30 * 60e3)) < 5);
+    assert.equal(state.gateMemory.FreshUnv, undefined);
+    assert.equal(state.gateMemory.Costly, undefined);
+    // the LP veto inside the desk records the pool in gate memory
+    add('FreshLp');
+    await desk.chiefConsider({ mint: 'FreshLp', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.gateMemory.FreshLp.scope, 'fresh');
+  }, () => 0.996, { lpPct: () => 0 });
+});

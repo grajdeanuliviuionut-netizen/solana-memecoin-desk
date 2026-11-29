@@ -78,7 +78,7 @@ const CONFIG = {
       ['jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL', 'JTO'], ['HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3', 'PYTH'],
       ['orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE', 'ORCA'], ['CzLSujWBLFsSjncfkh59rUFqvafWcY5tzedWJSuypump', 'GOAT'],
       ['2qEHjDLDLbuBgRYvsxhc5D6uDWAivNFZGan56P1tpump', 'PNUT'], ['ED5nyyWEzpPPiWimP8vYm7sD7TD3LAt3Q3gRTWHzPJBY', 'MOODENG'],
-      ['63LfDmNb3MQ8mw9MtZ2To9bEA2M71kZUUGq5tiJxcqj9', 'GIGA']
+      ['63LfDmNb3MQ8mw9MtZ2To9bEA2M71kZUUGq5tiJxcqj9', 'GIGA'], ['A8C3xuqscfmyLrte3VmTqrAq8kgMASius9AFNANwpump', 'FWOG']
     ],
     // symbol-based safety net (case-insensitive): stables, wrapped ETH/BTC and xxxSOL staking tokens
     skipSymbolPattern: '^(W?SOL|USDC|USDT|USDS|USDE|PYUSD|USD1|USDG|EURC|FDUSD|DAI|WETH|ETH|WBTC|BTC|CBBTC|ZBTC|TBTC|[A-Za-z]{0,8}SOL)$'
@@ -205,6 +205,8 @@ const CONFIG = {
     noBuyHours: 3,              // loosen one step if no paper buy in this many hours
     tightenAfterTrades: 10,     // look at this many most recent closed trades
     tightenIfAvgPctBelow: 0,    // tighten one step if their average after-cost % is below this
+    tightenMinTrades: 3,        // ...as soon as a strategy has 3 closed test trades (was: wait for 10)
+    noLoosenIfLosing: true,     // never loosen a strategy whose closed test trades average below 0% after costs (>= 2 trades), or while it is paused
     // Each hour, every listed knob moves one step. loosen:'down' means smaller is looser.
     // min = loosest allowed for 'down' knobs, tightest allowed for 'up' knobs (momentum h1 max).
     // max = tightest allowed for 'down' knobs, loosest allowed for 'up' knobs.
@@ -249,6 +251,14 @@ const CONFIG = {
   manualUnlocks: [
     { id: 't16u-fresh-2026-11-29', strategy: 'fresh', validUntil: '2026-11-29T17:10:57Z', note: 'manual unlock by Liviu (t16u: "unlock it")' }
   ],
+  // Gate memory: a coin / pool that failed a gate for a reason that does not change minute to minute is not sent
+  // to the CHIEF again for a while, so it stops taking candidate slots (max 8 per scan) from coins that can pass.
+  // Signals are still counted. The rules themselves are unchanged.
+  gateMemory: {
+    enabled: true,
+    structuralSafetyMin: 360,   // established coins (pullback / flush / range): top-10 > limit, mint / freeze authority not revoked
+    lpNotLockedMin: 30          // fresh pools whose LP is verifiably NOT locked/burned (re-checked after 30 min)
+  },
   test: {
     id: 'four-strategies-7d-2026-11',
     days: 7,                      // flagged complete after 7 days; the desk does NOT stop by itself

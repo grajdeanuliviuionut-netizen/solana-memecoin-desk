@@ -526,6 +526,18 @@ class Desk {
     this.say('BOUNCE', `Signals this scan: pullback ${sig.pullback} (${inPullback} in a pullback), flush ${sig.flush}, range ${sig.range}, fresh ${sig.fresh}.`,
       { signals: sig, inPullback, momentum: momentumN, rejectedBy: bounceVeto, stages: stageCount }, 'report', 'CHIEF');
     this.recordSignals(byStrat, now);
+    // gate memory: skip coins / pools that recently failed a gate for a reason that won't change in minutes
+    const skipped = { pullback: 0, flush: 0, range: 0, fresh: 0 };
+    const gm = s.gateMemory || (s.gateMemory = {});
+    for (const [mint, g] of Object.entries(gm)) if (!(g.until > now)) delete gm[mint];
+    for (const k of Object.keys(byStrat)) {
+      byStrat[k] = byStrat[k].filter((c) => {
+        const g = gm[c.mint];
+        const samePool = !g || !g.pool || (s.market[c.mint] && s.market[c.mint].pairAddress === g.pool); // fresh: only while it is still the same pool
+        if (g && g.until > now && samePool && g.scope === (k === 'fresh' ? 'fresh' : 'established')) { skipped[k]++; return false; }
+        return true;
+      });
+    }
 
     // fair order: strategies take turns (rotating start each scan); deepest liquidity first inside a strategy
     s.scanCount = (s.scanCount || 0) + 1;
@@ -545,11 +557,11 @@ class Desk {
     }
     this.scanPass = null;
     const td = S.testDay(s.test, now);
-    s.lastScan = { at: new Date(now).toISOString(), signals: sig, universe: univ, stages: stageCount, considered: Math.min(candidates.length, maxC),
+    s.lastScan = { at: new Date(now).toISOString(), signals: sig, universe: univ, stages: stageCount, considered: Math.min(candidates.length, maxC), skippedKnownFail: skipped,
       passing: Object.fromEntries(Object.entries(byStrat).map(([k, list]) => [k, list.filter((c) => c.strategy === k).map((c) => (s.market[c.mint] && s.market[c.mint].symbol) || c.mint.slice(0, 6))])) };
     // ONE log line per scan
     const watched = Object.keys(s.watchlist).length;
-    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} LP_reject=${pass.LP_reject} LP_pools_rejected=${s.lpRejects && s.lpRejects.pools ? s.lpRejects.uniquePools : 0} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} LP_reject=${pass.LP_reject} LP_pools_rejected=${s.lpRejects && s.lpRejects.pools ? s.lpRejects.uniquePools : 0} SKIP_known_fail=${skipped.pullback + skipped.flush + skipped.range + skipped.fresh} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
   }
 
   // Signals = entry-rule passes before RISK / SAFETY / COST / CHIEF. scanPasses counts every scan a coin passes;
@@ -655,6 +667,7 @@ class Desk {
         }
         this.agent('SAFETY', { status: s.agents.SAFETY.status === 'error' && !report ? 'error' : 'idle', runs: s.agents.SAFETY.runs + 1 });
         ok = add('SAFETY', safety);
+        if (!safety.pass) this.rememberGateFail(c.mint, strat, safety.reason, now);
       }
 
       // COST
@@ -812,6 +825,18 @@ class Desk {
     // keep the per-pool memory small: forget pools not seen for 24 h (their counts stay in the totals)
     const keys = Object.keys(r.pools);
     if (keys.length > 300) for (const k of keys) if (Date.now() - Date.parse(r.pools[k].lastAt) > 24 * 3600e3) delete r.pools[k];
+  }
+
+  // Remember a gate failure that won't change minute to minute (see CONFIG.gateMemory).
+  rememberGateFail(mint, strat, reason, now = Date.now()) {
+    const gc = CONFIG.gateMemory; if (!gc || !gc.enabled) return;
+    const s = this.state; const gm = s.gateMemory || (s.gateMemory = {});
+    let min = 0; let scope = 'established';
+    if (strat === 'fresh') { if (/^LP check: only /.test(reason)) { min = gc.lpNotLockedMin; scope = 'fresh'; } }
+    else if (/^top10 |authority NOT revoked/.test(reason)) min = gc.structuralSafetyMin;
+    if (!min) return;
+    const pool = scope === 'fresh' && s.market[mint] ? s.market[mint].pairAddress || null : null;
+    gm[mint] = { until: now + min * MIN, scope, pool, reason: String(reason).slice(0, 140), at: new Date(now).toISOString() };
   }
 
   lpCheckStatus(sc) {
@@ -1052,7 +1077,8 @@ class Desk {
         if (!knobs || !knobs.length) continue;
         const mine = (t) => S.strategyOf(t) === k && !t.legacy && (!s.test || t.openedAt >= s.test.startedAt);
         const view = { openTrades: s.openTrades.filter(mine), closedTrades: s.closedTrades.filter(mine) };
-        const decision = tuner.decideTuner(view, now, CONFIG.tuner, since);
+        const cool = S.checkStrategyCooldown(this.stratRisk(k, now), now);
+        const decision = tuner.decideTuner(view, now, CONFIG.tuner, since, { paused: !cool.pass });
         const rec = isPb ? s.tuner : (s.tuner.byStrategy[k] || (s.tuner.byStrategy[k] = { overrides: {}, lastRunAt: null, lastAction: null }));
         if (!isPb) { rec.lastRunAt = new Date(now).toISOString(); rec.lastAction = decision.action; }
         actions.push(`${k}:${decision.action}`);

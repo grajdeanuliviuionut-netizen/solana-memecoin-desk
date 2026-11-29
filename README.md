@@ -115,6 +115,14 @@ Shared vs per strategy:
 - **Signals** = coins that pass a strategy's entry rules before RISK / SAFETY / COST / CHIEF. `scanPasses` counts every scan
   a coin passes; `episodes` counts a coin once each time it starts passing. Hourly buckets are kept for 8 days.
 - The TUNER waits 3 h after the test start before its first loosen step, then works per strategy every hour.
+  Since improvement cycle 1: it tightens a strategy one step as soon as it has 3 closed test trades averaging below 0%
+  after costs (over its last ≤ 10), and it **never loosens** a strategy that is losing after costs (≥ 2 trades) or that
+  is paused by its loss streak (`tuner.tightenMinTrades`, `tuner.noLoosenIfLosing`).
+- **Gate memory** (`CONFIG.gateMemory`): an established coin that failed SAFETY for a structural reason (top-10 over the
+  limit, mint / freeze authority not revoked) is not sent to the CHIEF again for 6 h; a fresh pool whose LP is
+  verifiably NOT locked/burned is skipped for 30 min (only while it is still the coin's pool). Signals are still
+  counted; the rules are unchanged; it only stops known failures from using the 8 candidate slots per scan.
+  `[scan]` shows `SKIP_known_fail=` (candidates skipped this scan); `status.lastScan.skippedKnownFail` per strategy.
 
 Where to see it: `GET /api/status` → `strategies.{pullback,flush,range,fresh}` (trades, wins, win rate, average after-cost
 % and SOL per trade, P&L, open trades, pause, signals, TUNER overrides), `test` (day X of 7) and `lastScan`;
