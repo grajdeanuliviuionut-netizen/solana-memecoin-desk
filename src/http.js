@@ -7,8 +7,8 @@
  *    or, with opts.waitOnBackoff, wait the 60 s out and retry once)
  *  - per-host minimum gap between calls (GeckoTerminal: 2.5 s)
  *  - NEVER throws: always resolves to { ok, status, data, error }
- * It only performs GET requests to public data/quote endpoints, plus the optional
- * xAI chat call. There is no transaction or swap code anywhere in this project.
+ * GET to public data/quote endpoints, optional xAI chat, and read-only JSON-RPC
+ * POST to Solana public RPC (account/supply queries only). No transaction or swap code.
  */
 const { CONFIG } = require('./config');
 
@@ -79,11 +79,12 @@ async function fetchJson(url, opts = {}) {
         return { ok: false, status: 429, data: null, error: s.lastError };
       }
       if (!res.ok) {
-        const err = `HTTP ${res.status}`;
-        if (res.status >= 500 && attempt < retries) { await sleep(CONFIG.http.retryDelayMs); continue; }
-        s.fail++; s.lastError = err; s.lastErrorAt = Date.now(); report(host);
         let data = null;
         try { data = await res.json(); } catch { /* ignore */ }
+        const body = data && (typeof data.error === 'string' ? data.error : data.message || (typeof data.error === 'object' ? JSON.stringify(data.error).slice(0, 180) : ''));
+        const err = body ? `HTTP ${res.status}: ${body}` : `HTTP ${res.status}`;
+        if (res.status >= 500 && attempt < retries) { await sleep(CONFIG.http.retryDelayMs); continue; }
+        s.fail++; s.lastError = err; s.lastErrorAt = Date.now(); report(host);
         return { ok: false, status: res.status, data, error: err };
       }
       let data;

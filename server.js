@@ -65,6 +65,8 @@ setInterval(safe(() => desk.runDiscovery()), CONFIG.schedule.discoveryEveryMs);
 setInterval(safe(() => desk.runMarket()), CONFIG.schedule.marketEveryMs);
 setInterval(safe(() => desk.runMark()), CONFIG.schedule.markEveryMs);
 setInterval(safe(() => desk.rollDay()), CONFIG.schedule.reviewCheckEveryMs);
+setInterval(safe(() => desk.runTuner()), CONFIG.schedule.tunerEveryMs);
+setTimeout(safe(() => desk.runTuner()), 15000); // first look 15 s after start, then hourly
 
 function shutdown(sig) {
   console.log(`[desk] ${sig} received – saving state and exiting.`);

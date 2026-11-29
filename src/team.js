@@ -10,6 +10,8 @@ const store = require('./store');
 const R = require('./rules');
 const { computeStats, statsByStrategy, performanceReview } = require('./stats');
 const { chiefSecondOpinion } = require('./ai');
+const { fetchSafetyFromRpc, rugcheckErrorText } = require('./safety-rpc');
+const tuner = require('./tuner');
 
 const MIN = 60 * 1000;
 
@@ -20,10 +22,11 @@ const ROSTER = {
   TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
   BOUNCE:      { title: 'Pullback & Bounce Detector', job: 'For uptrending coins, either a 4-16% pullback with a bounce, or a momentum-continuation setup near the 2-h highs. Tags the strategy on the trade.' },
   RISK:        { title: 'Risk Manager', job: 'Coin hygiene (12 h re-trade, 3 d after stop loss) and account limits (max open, SOL in trades, daily loss, loss-streak pause, REVIEW NEEDED balance).' },
-  SAFETY:      { title: 'Safety Officer', job: 'RugCheck report: mint & freeze authority revoked, not rugged, top-10 holders <= 35%.' },
+  SAFETY:      { title: 'Safety Officer', job: 'RugCheck first (mint & freeze revoked, not rugged, top-10 holders without pools <= 35%). If RugCheck fails, the same facts are read from Solana public RPC, skipping off-curve (PDA) owners. If both fail, veto.' },
   COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for 0.1 SOL then sell quote for those tokens; vetoes if the round trip costs > 1.2%.' },
   EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks every open trade every 15 s with a fresh Jupiter sell quote, applies after-cost exits, books paper sells.' },
-  PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG.' }
+  PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG itself.' },
+  TUNER:       { title: 'Tuner', job: 'Once an hour, loosens entry knobs one step if there has been no paper buy in 3 hours, or tightens one step if the last 10 closed trades average below 0% after costs. Never touches risk, safety, the cost cap, trade size or paper mode.' }
 };
 const REQUIRED_FOR_BUY = ['TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST'];
 
@@ -31,7 +34,11 @@ class Desk {
   constructor(state) {
     this.state = state;
     this.startedAt = Date.now();
-    this.running = { discovery: false, market: false, mark: false, buy: false };
+    this.running = { discovery: false, market: false, mark: false, buy: false, tuner: false };
+    if (!state.tuner) state.tuner = { overrides: {}, lastRunAt: null, lastAction: null, history: [] };
+    if (!state.tuner.overrides) state.tuner.overrides = {};
+    if (!Array.isArray(state.tuner.history)) state.tuner.history = [];
+    tuner.applyOverrides(CONFIG.entry, state.tuner.overrides, CONFIG.tuner.knobs);
     for (const [name, info] of Object.entries(ROSTER)) {
       const prev = state.agents[name] || {};
       state.agents[name] = {
@@ -68,6 +75,7 @@ class Desk {
 
   agentError(name, err) {
     const a = this.state.agents[name];
+    if (!a) return;
     a.errors++; a.lastError = `${new Date().toISOString()} ${err}`; a.status = 'error';
   }
 
@@ -361,10 +369,29 @@ class Desk {
           const res = await fetchJson(CONFIG.safety.rugcheckUrl.replace('{mint}', c.mint));
           if (res.ok && res.data) {
             report = R.slimRugcheckReport(res.data, CONFIG.safety);
+            report.source = 'rugcheck';
             s.rugcheckCache[c.mint] = { at: Date.now(), report };
-          } else this.agentError('SAFETY', `RugCheck: ${res.error}`);
+            this.say('SAFETY', `${sym}: using RugCheck.`, { source: 'rugcheck' }, 'info');
+          } else {
+            const rugErr = rugcheckErrorText(res);
+            this.agentError('SAFETY', `RugCheck: ${rugErr}`);
+            this.say('SAFETY', `${sym}: RugCheck failed (${rugErr}). Trying Solana public RPC.`, { source: 'rugcheck', error: rugErr }, 'error');
+            const fb = await fetchSafetyFromRpc(c.mint, fetchJson, CONFIG.safety);
+            if (fb.ok && fb.report) {
+              report = fb.report;
+              s.rugcheckCache[c.mint] = { at: Date.now(), report };
+              this.say('SAFETY', `${sym}: using Solana RPC fallback. ${fb.log}`, { source: 'solana-rpc', unknownOwnerCount: report.unknownOwnerCount, pdaExcludedCount: report.pdaExcludedCount }, 'info');
+            } else {
+              this.agentError('SAFETY', `RPC fallback: ${fb.error}`);
+              this.say('SAFETY', `${sym}: Solana RPC fallback failed (${fb.error}).`, { source: 'solana-rpc', error: fb.error }, 'error');
+            }
+          }
         }
         safety = R.checkSafety(report, CONFIG.safety);
+        if (report && report.source) {
+          safety.numbers = Object.assign({ source: report.source, unknownOwnerCount: report.unknownOwnerCount || 0, pdaExcludedCount: report.pdaExcludedCount || 0 }, safety.numbers);
+          if (safety.pass) safety.reason = `[${report.source}] ${safety.reason}`;
+        }
         this.agent('SAFETY', { status: s.agents.SAFETY.status === 'error' && !report ? 'error' : 'idle', runs: s.agents.SAFETY.runs + 1 });
         ok = add('SAFETY', safety);
       }
@@ -582,6 +609,50 @@ class Desk {
     return review;
   }
 
+  // ---------- TUNER (hourly) ----------
+  runTuner(now = Date.now()) {
+    if (this.running.tuner) return;
+    this.running.tuner = true;
+    const s = this.state;
+    try {
+      if (!CONFIG.tuner.enabled) { this.agent('TUNER', { status: 'idle' }); return; }
+      this.agent('TUNER', { status: 'working', lastRunAt: new Date().toISOString() });
+      const decision = tuner.decideTuner(s, now, CONFIG.tuner);
+      s.tuner.lastRunAt = new Date(now).toISOString();
+      s.tuner.lastAction = decision.action;
+      if (decision.action === 'hold') {
+        this.agent('TUNER', { status: 'idle', runs: s.agents.TUNER.runs + 1 });
+        this.say('TUNER', `No change: ${decision.reason}.`, { hoursSinceBuy: decision.hoursSinceBuy === Infinity ? null : R.r2(decision.hoursSinceBuy), avgPct: decision.avgPct }, 'info');
+        this.save();
+        return;
+      }
+      const beforeCost = CONFIG.cost.maxRoundTripPct;
+      const beforeRisk = CONFIG.risk.maxOpenTrades;
+      const beforeSize = CONFIG.paper.tradeSizeSol;
+      const { changes, overrides } = tuner.takeStep(CONFIG.entry, CONFIG.tuner.knobs, decision.action);
+      tuner.applyOverrides(CONFIG.entry, overrides, CONFIG.tuner.knobs);
+      s.tuner.overrides = overrides;
+      if (CONFIG.cost.maxRoundTripPct !== beforeCost || CONFIG.risk.maxOpenTrades !== beforeRisk || CONFIG.paper.tradeSizeSol !== beforeSize) {
+        throw new Error('TUNER tried to change a forbidden field — aborted');
+      }
+      this.agent('TUNER', { status: 'idle', runs: s.agents.TUNER.runs + 1 });
+      if (!changes.length) {
+        this.say('TUNER', `Wanted to ${decision.action} (${decision.reason}) but every knob is already at its ${decision.action === 'loosen' ? 'floor' : 'ceiling'}.`, { action: decision.action }, 'info');
+      } else {
+        const line = changes.map((c) => `${c.path} ${c.from} → ${c.to}`).join(', ');
+        this.say('TUNER', `${decision.action === 'loosen' ? 'Loosened' : 'Tightened'} one step: ${line}. Reason: ${decision.reason}.`, { action: decision.action, changes }, 'suggest');
+        s.tuner.history.push({ at: new Date(now).toISOString(), action: decision.action, reason: decision.reason, changes });
+        if (s.tuner.history.length > 100) s.tuner.history.splice(0, s.tuner.history.length - 100);
+      }
+      this.save();
+    } catch (e) {
+      this.agentError('TUNER', e.message);
+      this.say('TUNER', `Tuner error handled: ${e.message}`, null, 'error');
+    } finally {
+      this.running.tuner = false;
+    }
+  }
+
   // ---------- status for the API ----------
   status() {
     const s = this.state; const now = Date.now();
@@ -633,6 +704,7 @@ class Desk {
       latestReview: s.reviews[s.reviews.length - 1] || null,
       ai: { enabled: CONFIG.ai.enabled, agent: CONFIG.ai.agent, model: CONFIG.ai.enabled ? CONFIG.ai.model : null, callsToday: s.ai.day === today ? s.ai.calls : 0, dailyCap: CONFIG.ai.dailyCallCap, failures: s.ai.failures, blocks: s.ai.blocks },
       sources: sourceStatus(),
+      tuner: { lastRunAt: s.tuner && s.tuner.lastRunAt, lastAction: s.tuner && s.tuner.lastAction, overrides: (s.tuner && s.tuner.overrides) || {}, history: ((s.tuner && s.tuner.history) || []).slice(-5) },
       config: CONFIG
     };
   }

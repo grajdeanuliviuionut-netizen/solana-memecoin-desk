@@ -35,6 +35,7 @@ function freshState() {
     lastDiscoveryAt: null,
     lastMarketAt: null,
     lastMarkAt: null,
+    tuner: { overrides: {}, lastRunAt: null, lastAction: null, history: [] },
     seq: 0
   };
 }
@@ -49,6 +50,7 @@ function load() {
       const merged = Object.assign(base, raw);
       merged.risk = Object.assign(base.risk, raw.risk || {});
       merged.ai = Object.assign(base.ai, raw.ai || {});
+      merged.tuner = Object.assign(base.tuner, raw.tuner || {});
       return { state: merged, loaded: true };
     }
   } catch (e) {
