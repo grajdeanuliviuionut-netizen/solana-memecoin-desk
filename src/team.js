@@ -18,7 +18,7 @@ const MIN = 60 * 1000;
 
 const ROSTER = {
   CHIEF:       { title: 'Chief', job: 'Receives every report, has the final say on each buy (only if every required agent approved). Optional AI second opinion that can only block.' },
-  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min pulls GeckoTerminal trending + top-volume pools (3 pages), keeps a watch list of up to 200 base-token mints, drops coins unseen for 6 h. Every 2 min reads one GeckoTerminal page (5-min trending pools, or new pools) for the FRESH watch list (pools up to 30 min old).' },
+  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min pulls GeckoTerminal trending + top-volume pools (3 pages), keeps a watch list of up to 200 base-token mints, drops coins unseen for 6 h. Every 4 min reads one GeckoTerminal page (5-min trending pools) for the FRESH watch list (pools up to 30 min old). Discovery waits out a 60 s GeckoTerminal 429 back-off instead of skipping.' },
   MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
   TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
   BOUNCE:      { title: 'Setup Detector', job: 'Runs the four test strategies on every coin: pullback (4-16% pullback with a bounce), flush rebound, big-coin range and fresh pools. Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
@@ -42,6 +42,7 @@ class Desk {
     if (!state.tuner.byStrategy) state.tuner.byStrategy = {};
     for (const k of ['strategyRisk', 'signals', 'freshWatch', 'ranges', 'rangeOwn']) if (!state[k] || typeof state[k] !== 'object') state[k] = {};
     if (!Array.isArray(state.signalsHourly)) state.signalsHourly = [];
+    this.applyTunerResets(Date.now());
     // saved TUNER overrides are re-applied inside the CURRENT floors / ceilings, and the saved values are clamped too
     const clampSaved = (target, ov, knobs) => {
       tuner.applyOverrides(target, ov, knobs);
@@ -66,6 +67,27 @@ class Desk {
     }
     if (this.pendingTestStart) this.startTest(Date.now());
     this.applyManualUnlocks(Date.now());
+  }
+
+  // One-shot TUNER reset of ONE strategy (CONFIG.tunerResets): its knobs go back to their floors (the written rules)
+  // and its saved overrides are cleared. Recorded in state.tunerResets and never re-applied.
+  applyTunerResets(now, list = CONFIG.tunerResets || []) {
+    const s = this.state;
+    s.tunerResets = s.tunerResets || [];
+    for (const u of list) {
+      const knobs = u && (CONFIG.tuner.strategyKnobs || {})[u.strategy];
+      const target = u && CONFIG.strategies[u.strategy];
+      if (!u || !u.id || !knobs || !target) continue;
+      if (s.tunerResets.some((x) => x.id === u.id)) continue;
+      const rec = s.tuner.byStrategy[u.strategy] || (s.tuner.byStrategy[u.strategy] = { overrides: {}, lastRunAt: null, lastAction: null });
+      const before = Object.assign({}, rec.overrides || {});
+      rec.overrides = {};
+      const after = {};
+      for (const kb of knobs) { const v = kb.loosen === 'up' ? kb.max : kb.min; tuner.setPath(target, kb.path, v); after[kb.path] = v; }
+      s.tunerResets.push({ id: u.id, strategy: u.strategy, at: new Date(now).toISOString(), before, after, note: u.note || '' });
+      this.say('CHIEF', `TUNER reset: ${u.strategy} entry knobs back to the written rules (${Object.entries(after).map(([k, v]) => k + ' ' + v).join(', ')}). Reason: ${u.note || 'manual reset'}. Risk, safety and cost caps unchanged. PAPER only.`,
+        { reset: u.id, strategy: u.strategy, before, after }, 'info');
+    }
   }
 
   // One-shot, auditable manual unlock of a strategy's loss-streak pause (CONFIG.manualUnlocks).
@@ -170,8 +192,7 @@ class Desk {
       const now = Date.now();
       let fetched = 0; let failed = 0; let seen = 0; let added = 0; let skipped = 0;
       for (const url of urls) {
-        if (isBackingOff('api.geckoterminal.com')) { failed++; this.say('SCOUT', 'Skipping a GeckoTerminal call – host is backing off after HTTP 429.', rateLine('api.geckoterminal.com'), 'error'); continue; }
-        const res = await fetchJson(url); // 4 s shared GT gap; fail fast on 429 (retry next cycle)
+        const res = await fetchJson(url, { waitOnBackoff: true }); // 4 s shared GT gap; wait out a 60 s 429 back-off and retry
         if (!res.ok || !res.data || !Array.isArray(res.data.data)) { failed++; this.say('SCOUT', `GeckoTerminal call failed: ${res.error || 'bad payload'}`, { url: url.replace('https://api.geckoterminal.com/api/v2', '') }, 'error'); continue; }
         fetched++;
         for (const pool of res.data.data) {
@@ -225,17 +246,16 @@ class Desk {
   }
 
   // ---------- SCOUT: fresh pools (FRESH strategy) ----------
-  // One GeckoTerminal call per run (every 2 min), alternating new_pools and 5-min trending pools.
+  // One GeckoTerminal call per run (every 4 min), rotating 5-min trending pages.
   async runFreshDiscovery(now = Date.now()) {
     const fc = CONFIG.strategies.fresh;
     if (!fc || !fc.enabled || this.running.fresh) return;
     this.running.fresh = true;
     const s = this.state;
     try {
-      if (isBackingOff('api.geckoterminal.com')) return;
       const url = fc.freshUrls[(this.freshTurn || 0) % fc.freshUrls.length];
       this.freshTurn = (this.freshTurn || 0) + 1;
-      const res = await fetchJson(url);
+      const res = await fetchJson(url, { waitOnBackoff: true }); // wait out a 60 s 429 back-off instead of skipping the scout
       if (!res.ok || !res.data || !Array.isArray(res.data.data)) { this.agentError('SCOUT', `fresh pools: ${res.error || 'bad payload'}`); return; }
       const skipMints = new Set(CONFIG.discovery.skipMints);
       const skipRe = new RegExp(CONFIG.discovery.skipSymbolPattern, 'i');
@@ -333,7 +353,8 @@ class Desk {
   async fetchRanges(now = Date.now()) {
     const rc = CONFIG.strategies.range; const s = this.state;
     if (!rc || !rc.enabled) return 0;
-    if (isBackingOff('api.geckoterminal.com')) return 0;
+    // Skip (do not wait) when GT is backing off or discovery is already waiting: the 15-min scout is more important.
+    if (isBackingOff('api.geckoterminal.com') || this.running.discovery) return 0;
     const need = [];
     for (const [mint, m] of Object.entries(s.market)) {
       if (!s.watchlist[mint] || !m || m.stale || !m.pairAddress) continue;
@@ -475,9 +496,9 @@ class Desk {
   async backfillHistory() {
     const bf = CONFIG.historyBackfill; const s = this.state;
     if (!bf.enabled) return;
-    if (bf.skipWhenBackingOff && isBackingOff('api.geckoterminal.com')) {
+    if (this.running.discovery || (bf.skipWhenBackingOff && isBackingOff('api.geckoterminal.com'))) {
       const gt = rateLine('api.geckoterminal.com');
-      console.log(`[gt] backfill skipped (backing off) backoffMsLeft=${gt.backoffMsLeft}`);
+      console.log(`[gt] backfill skipped (${this.running.discovery ? 'discovery running' : 'backing off'}) backoffMsLeft=${gt.backoffMsLeft}`);
       return;
     }
     const now = Date.now();

@@ -583,6 +583,41 @@ test('TUNER: fresh tightening is judged only on trades after the LP check went l
   });
 });
 
+test('TUNER: one-shot flush reset puts its knobs back on the written rules; flush tightening is judged only on cycle-2 trades', async () => {
+  const cfg = CONFIG.tuner;
+  assert.equal(cfg.judgeSince.flush, '2026-11-29T19:24:00Z');
+  assert.ok(CONFIG.tunerResets.some((u) => u.strategy === 'flush'));
+  const fk = cfg.strategyKnobs.flush;
+  await withDesk(async ({ desk, state }) => {
+    // simulate a saved state where the TUNER had pushed flush to its ceilings
+    const ceil = {}; for (const kb of fk) ceil[kb.path] = kb.max;
+    state.tuner.byStrategy.flush = { overrides: Object.assign({}, ceil), lastRunAt: null, lastAction: 'tighten' };
+    state.tunerResets = [];
+    const riskBefore = JSON.stringify([CONFIG.risk, CONFIG.cost, CONFIG.safety, CONFIG.strategies.flush.sizeSol, CONFIG.strategies.flush.maxRoundTripPct]);
+    desk.applyTunerResets(Date.now());
+    assert.deepEqual(state.tuner.byStrategy.flush.overrides, {});
+    for (const kb of fk) assert.equal(tuner.getPath(CONFIG.strategies.flush, kb.path), kb.min, kb.path);
+    assert.equal(CONFIG.strategies.flush.minDropPct, 12); assert.equal(CONFIG.strategies.flush.maxAboveLowPct, 3);
+    assert.equal(JSON.stringify([CONFIG.risk, CONFIG.cost, CONFIG.safety, CONFIG.strategies.flush.sizeSol, CONFIG.strategies.flush.maxRoundTripPct]), riskBefore);
+    assert.equal(state.tunerResets.length, 1); assert.deepEqual(state.tunerResets[0].before, ceil);
+    // never re-applied: a later real tighten stays
+    state.tuner.byStrategy.flush.overrides = { minDropPct: 13 };
+    desk.applyTunerResets(Date.now());
+    assert.deepEqual(state.tuner.byStrategy.flush.overrides, { minDropPct: 13 });
+    assert.equal(state.tunerResets.length, 1);
+    // tightening judged only on trades after the cycle-2 deploy: 2 old losers + 1 new winner -> hold, knobs unchanged
+    const gate = Date.parse(cfg.judgeSince.flush); const now = gate + 14 * 3600e3;
+    const tr = (pct, at) => ({ strategy: 'flush', openedAt: at, closedAt: at + 60e3, pnlPct: pct, pnlSol: pct / 1000, symbol: 'X', mint: 'F' + at });
+    state.test.startedAt = gate - 7 * 3600e3;
+    state.tuner.byStrategy.flush.overrides = {}; for (const kb of fk) tuner.setPath(CONFIG.strategies.flush, kb.path, kb.min);
+    state.closedTrades.push(tr(-0.83, gate - 5.5 * 3600e3), tr(-7.31, gate - 1.8 * 3600e3), tr(4.58, gate + 4.6 * 3600e3));
+    desk.runTuner(now);
+    const rec = state.tuner.byStrategy.flush;
+    assert.equal(rec.lastAction, 'hold', rec.lastReason); assert.equal(rec.judgedTrades, 1);
+    for (const kb of fk) assert.equal(tuner.getPath(CONFIG.strategies.flush, kb.path), kb.min, kb.path);
+  });
+});
+
 test('gate memory: structural safety failures and LP-not-locked pools are skipped for a while; other vetoes are not', async () => {
   await withDesk(async ({ desk, state, add }) => {
     const now = Date.now();

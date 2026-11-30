@@ -665,3 +665,90 @@ test('TUNER agent writes old → new in the team chat and reapplies overrides on
     restoreEntry(snap);
   }
 });
+
+
+test('fetch helper: waitOnBackoff waits out the 429 back-off and retries once', async () => {
+  http._resetForTests();
+  const prev = CONFIG.http.backoff429Ms;
+  CONFIG.http.backoff429Ms = 40;
+  try {
+    let calls = 0;
+    const fake = async () => {
+      calls++;
+      if (calls === 1) return { status: 429, ok: false, json: async () => ({}) };
+      return { status: 200, ok: true, json: async () => ({ ok: true, n: calls }) };
+    };
+    const a = await http.fetchJson('https://example.invalid/wait', { fetchImpl: fake, waitOnBackoff: true });
+    assert.equal(a.ok, true);
+    assert.equal(a.data.n, 2);
+    assert.equal(calls, 2);
+  } finally {
+    CONFIG.http.backoff429Ms = prev;
+    http._resetForTests();
+  }
+});
+
+test('discovery waits out a GeckoTerminal back-off instead of skipping; fresh scout is every 4 min; range does not wait', async () => {
+  assert.equal(CONFIG.schedule.freshDiscoveryEveryMs, 4 * 60 * 1000);
+  http._resetForTests();
+  const prevBackoff = CONFIG.http.backoff429Ms;
+  const prevGap = CONFIG.http.hostGapMs['api.geckoterminal.com'];
+  CONFIG.http.backoff429Ms = 40;
+  CONFIG.http.hostGapMs['api.geckoterminal.com'] = 0;
+  const store = require('../src/store');
+  const { Desk } = require('../src/team');
+  const state = store.freshState();
+  const desk = new Desk(state);
+  const pool = (mint, symbol) => ({
+    relationships: { base_token: { data: { id: 'solana_' + mint } } },
+    attributes: { name: symbol + ' / SOL', address: 'Pool' + mint }
+  });
+  const realFetch = globalThis.fetch;
+  let gtCalls = 0;
+  const gtOk = async () => {
+    gtCalls++;
+    return { status: 200, ok: true, json: async () => ({ data: [pool('WaitMint' + String(gtCalls).padStart(32, '1'), 'WT' + gtCalls)] }) };
+  };
+  try {
+    // Already backing off: discovery must wait and still fetch every page (it used to skip the whole run).
+    await http.fetchJson('https://api.geckoterminal.com/trip', { fetchImpl: async () => ({ status: 429, ok: false, json: async () => ({}) }) });
+    assert.equal(http.isBackingOff('api.geckoterminal.com'), true);
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (!u.includes('geckoterminal')) return { status: 200, ok: true, json: async () => ({}) };
+      return gtOk();
+    };
+    const sizeBefore = Object.keys(state.watchlist).length;
+    await desk.runDiscovery();
+    assert.ok(gtCalls >= 4, 'discovery fetched all pages after waiting, got ' + gtCalls);
+    const added = Object.values(state.watchlist).filter((w) => String(w.symbol).startsWith('WT'));
+    assert.ok(added.length >= 4, 'watch list grew from GeckoTerminal after the back-off, got ' + added.length);
+    assert.ok(Object.keys(state.watchlist).length > sizeBefore);
+    assert.ok(state.lastDiscoveryAt);
+
+    // Fresh scout also waits instead of returning early, then gets a page.
+    http._resetForTests();
+    await http.fetchJson('https://api.geckoterminal.com/trip2', { fetchImpl: async () => ({ status: 429, ok: false, json: async () => ({}) }) });
+    assert.equal(http.isBackingOff('api.geckoterminal.com'), true);
+    const freshCallsBefore = gtCalls;
+    await desk.runFreshDiscovery(Date.now());
+    assert.ok(gtCalls > freshCallsBefore, 'fresh scout called GeckoTerminal after waiting');
+
+    // Range refresh skips (does not wait) while backing off, and also while discovery is running, so it cannot starve the scout.
+    http._resetForTests();
+    await http.fetchJson('https://api.geckoterminal.com/trip3', { fetchImpl: async () => ({ status: 429, ok: false, json: async () => ({}) }) });
+    const callsBeforeRange = gtCalls;
+    assert.equal(await desk.fetchRanges(Date.now()), 0);
+    assert.equal(gtCalls, callsBeforeRange);
+    http._resetForTests();
+    desk.running.discovery = true;
+    assert.equal(await desk.fetchRanges(Date.now()), 0);
+    assert.equal(gtCalls, callsBeforeRange);
+    desk.running.discovery = false;
+  } finally {
+    globalThis.fetch = realFetch;
+    CONFIG.http.backoff429Ms = prevBackoff;
+    CONFIG.http.hostGapMs['api.geckoterminal.com'] = prevGap;
+    http._resetForTests();
+  }
+});

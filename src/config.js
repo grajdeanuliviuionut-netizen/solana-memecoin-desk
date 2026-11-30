@@ -22,7 +22,7 @@ const CONFIG = {
     reviewCheckEveryMs: 60 * 1000,    // how often we check whether the UTC day rolled over
     tunerEveryMs: 60 * 60 * 1000,     // TUNER: review entry knobs once an hour
     maxCandidatesPerScan: 8,          // CHIEF looks at most at 8 candidates per scan (signals are still all counted)
-    freshDiscoveryEveryMs: 2 * 60 * 1000 // FRESH scout: 1 GeckoTerminal call per run (5-min trending pages 1/2, new pools)
+    freshDiscoveryEveryMs: 4 * 60 * 1000 // FRESH scout: 1 GeckoTerminal call per run (every 4 min; was 2, to leave room after GT 429s)
   },
 
   http: {
@@ -31,7 +31,7 @@ const CONFIG = {
     retryDelayMs: 1000,
     backoff429Ms: 60000,  // after HTTP 429, pause that host for 60 s
     hostGapMs: {          // minimum gap between calls to the same host
-      'api.geckoterminal.com': 6500, // 4 s between GT calls; shared by discovery and backfill
+      'api.geckoterminal.com': 4000, // 4 s between GT calls; shared by discovery and backfill
       'api.dexscreener.com': 250,
       'api.rugcheck.xyz': 1000,
       'lite-api.jup.ag': 250,
@@ -209,7 +209,8 @@ const CONFIG = {
     noLoosenIfLosing: true,
     // Only trades opened at/after these times may make the TUNER tighten a strategy. Older trades stay in results and stats
     // (and still block loosening via noLoosenIfLosing). fresh: first LP-gated deploy, 29 Nov 2026 14:59 UK (GMT = UTC).
-    judgeSince: { fresh: '2026-11-29T14:59:00Z' },     // never loosen a strategy whose closed test trades average below 0% after costs (>= 2 trades), or while it is paused
+    judgeSince: { fresh: '2026-11-29T14:59:00Z', flush: '2026-11-29T19:24:00Z' }, // flush: cycle-2 rules (max 3% off low, m5 up, profit lock) deployed 29 Nov 19:24 UK
+        // never loosen a strategy whose closed test trades average below 0% after costs (>= 2 trades), or while it is paused
     // Each hour, every listed knob moves one step. loosen:'down' means smaller is looser.
     // min = loosest allowed for 'down' knobs, tightest allowed for 'up' knobs (momentum h1 max).
     // max = tightest allowed for 'down' knobs, loosest allowed for 'up' knobs.
@@ -254,6 +255,13 @@ const CONFIG = {
   // One-shot manual unlocks of ONE strategy's loss-streak pause, asked for by the user.
   // Applied once at startup (recorded in state.manualUnlocks, never re-applied) and only before validUntil.
   // Resets only that strategy's cooldown and loss streak; shared limits, other strategies and the LP check are untouched.
+  // One-shot TUNER resets: put ONE strategy's TUNER knobs back on their floors (= the written rules) and clear its saved
+  // overrides. Applied once at startup (recorded in state.tunerResets, never re-applied). Never touches risk, safety,
+  // cost caps, size or mode. flush: the TUNER had tightened every knob to its ceiling on 2 trades taken under the
+  // pre-cycle-2 rules (the only trade under the current rules won +4.58%).
+  tunerResets: [
+    { id: 'flush-cycle2-2026-11-30', strategy: 'flush', note: 'tightened on pre-cycle-2 trades; reset to the written rules' }
+  ],
   manualUnlocks: [
     { id: 't16u-fresh-2026-11-29', strategy: 'fresh', validUntil: '2026-11-29T17:10:57Z', note: 'manual unlock by Liviu (t16u: "unlock it")' }
   ],
@@ -319,7 +327,7 @@ const CONFIG = {
       minLiquidityUsd: 30000,
       minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
       minBuySellRatio: 1.4,       // buys / sells since creation
-      // One GT call per fresh-scout run (every 2 min), rotating through 5-min trending pages 1-4 (cycle 2: the duplicate
+      // One GT call per fresh-scout run (every 4 min), rotating through 5-min trending pages 1-4 (cycle 2: the duplicate
       // page 1 and new_pools were dropped – new_pools only shows ~1 min of tiny bonding curves).
       freshUrls: [
         'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',
