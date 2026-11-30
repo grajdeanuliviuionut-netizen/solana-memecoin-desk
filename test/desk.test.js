@@ -688,13 +688,17 @@ test('fetch helper: waitOnBackoff waits out the 429 back-off and retries once', 
   }
 });
 
-test('discovery waits out a GeckoTerminal back-off instead of skipping; fresh scout is every 4 min; range does not wait', async () => {
+test('discovery uses DexScreener lists and waits out a GeckoTerminal trending back-off; fresh scout is every 4 min; range does not wait', async () => {
   assert.equal(CONFIG.schedule.freshDiscoveryEveryMs, 4 * 60 * 1000);
+  assert.equal(CONFIG.discovery.poolsPages, 0);
+  assert.ok(CONFIG.http.hostGapMs['api.dexscreener.com'] >= 300); // under 200 calls/min
   http._resetForTests();
   const prevBackoff = CONFIG.http.backoff429Ms;
   const prevGap = CONFIG.http.hostGapMs['api.geckoterminal.com'];
+  const prevDs = CONFIG.http.hostGapMs['api.dexscreener.com'];
   CONFIG.http.backoff429Ms = 40;
   CONFIG.http.hostGapMs['api.geckoterminal.com'] = 0;
+  CONFIG.http.hostGapMs['api.dexscreener.com'] = 0;
   const store = require('../src/store');
   const { Desk } = require('../src/team');
   const state = store.freshState();
@@ -704,29 +708,39 @@ test('discovery waits out a GeckoTerminal back-off instead of skipping; fresh sc
     attributes: { name: symbol + ' / SOL', address: 'Pool' + mint }
   });
   const realFetch = globalThis.fetch;
-  let gtCalls = 0;
-  const gtOk = async () => {
-    gtCalls++;
-    return { status: 200, ok: true, json: async () => ({ data: [pool('WaitMint' + String(gtCalls).padStart(32, '1'), 'WT' + gtCalls)] }) };
-  };
+  let gtCalls = 0; let dsCalls = 0; let volumePages = 0;
   try {
-    // Already backing off: discovery must wait and still fetch every page (it used to skip the whole run).
     await http.fetchJson('https://api.geckoterminal.com/trip', { fetchImpl: async () => ({ status: 429, ok: false, json: async () => ({}) }) });
     assert.equal(http.isBackingOff('api.geckoterminal.com'), true);
     globalThis.fetch = async (url) => {
       const u = String(url);
-      if (!u.includes('geckoterminal')) return { status: 200, ok: true, json: async () => ({}) };
-      return gtOk();
+      if (u.includes('geckoterminal') && u.includes('/networks/solana/pools?')) { volumePages++; return { status: 200, ok: true, json: async () => ({ data: [] }) }; }
+      if (u.includes('geckoterminal')) {
+        gtCalls++;
+        return { status: 200, ok: true, json: async () => ({ data: [pool('WaitMint' + String(gtCalls).padStart(32, '1'), 'WT' + gtCalls)] }) };
+      }
+      if (u.includes('dexscreener.com/latest/dex/search')) {
+        dsCalls++;
+        return { status: 200, ok: true, json: async () => ({ pairs: [{ chainId: 'solana', pairAddress: 'DsPair1', dexId: 'pumpswap', baseToken: { address: 'DsSearchMint1111111111111111111111111111111', symbol: 'DSS', name: 'DS Search' }, quoteToken: { address: 'So11111111111111111111111111111111111111112', symbol: 'SOL' } }] }) };
+      }
+      if (u.includes('dexscreener.com')) {
+        dsCalls++;
+        return { status: 200, ok: true, json: async () => [{ chainId: 'solana', tokenAddress: 'DsProfMint11111111111111111111111111111111', symbol: 'DSP' }] };
+      }
+      return { status: 200, ok: true, json: async () => ({}) };
     };
     const sizeBefore = Object.keys(state.watchlist).length;
     await desk.runDiscovery();
-    assert.ok(gtCalls >= 4, 'discovery fetched all pages after waiting, got ' + gtCalls);
-    const added = Object.values(state.watchlist).filter((w) => String(w.symbol).startsWith('WT'));
-    assert.ok(added.length >= 4, 'watch list grew from GeckoTerminal after the back-off, got ' + added.length);
+    assert.equal(volumePages, 0, 'GeckoTerminal volume pages must not be called');
+    assert.ok(gtCalls >= 1, 'discovery waited out the GT back-off and fetched trending, got ' + gtCalls);
+    assert.ok(dsCalls >= 1, 'DexScreener discovery was called, got ' + dsCalls);
+    const fromGt = Object.values(state.watchlist).filter((w) => (w.sources || []).includes('gt-trending') && String(w.symbol).startsWith('WT'));
+    assert.ok(fromGt.length >= 1, 'watch list grew from GeckoTerminal trending, got ' + fromGt.length);
+    assert.ok(state.watchlist['DsSearchMint1111111111111111111111111111111'], 'search pair was added');
+    assert.ok(state.watchlist['DsProfMint11111111111111111111111111111111'], 'profile token was added');
     assert.ok(Object.keys(state.watchlist).length > sizeBefore);
     assert.ok(state.lastDiscoveryAt);
 
-    // Fresh scout also waits instead of returning early, then gets a page.
     http._resetForTests();
     await http.fetchJson('https://api.geckoterminal.com/trip2', { fetchImpl: async () => ({ status: 429, ok: false, json: async () => ({}) }) });
     assert.equal(http.isBackingOff('api.geckoterminal.com'), true);
@@ -734,7 +748,6 @@ test('discovery waits out a GeckoTerminal back-off instead of skipping; fresh sc
     await desk.runFreshDiscovery(Date.now());
     assert.ok(gtCalls > freshCallsBefore, 'fresh scout called GeckoTerminal after waiting');
 
-    // Range refresh skips (does not wait) while backing off, and also while discovery is running, so it cannot starve the scout.
     http._resetForTests();
     await http.fetchJson('https://api.geckoterminal.com/trip3', { fetchImpl: async () => ({ status: 429, ok: false, json: async () => ({}) }) });
     const callsBeforeRange = gtCalls;
@@ -749,6 +762,7 @@ test('discovery waits out a GeckoTerminal back-off instead of skipping; fresh sc
     globalThis.fetch = realFetch;
     CONFIG.http.backoff429Ms = prevBackoff;
     CONFIG.http.hostGapMs['api.geckoterminal.com'] = prevGap;
+    CONFIG.http.hostGapMs['api.dexscreener.com'] = prevDs;
     http._resetForTests();
   }
 });

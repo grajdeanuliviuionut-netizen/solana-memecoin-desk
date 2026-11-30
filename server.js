@@ -56,6 +56,15 @@ app.get('/api/strategies', (req, res) => {
 });
 
 app.get('/api/reviews', (req, res) => res.json(state.reviews.slice().reverse()));
+// Fresh RugCheck audit log (insiders, risks, creator, mutable metadata, log-only / enforced vetoes)
+app.get('/api/fresh-audit', (req, res) => {
+  try {
+    const out = desk.freshAuditStatus();
+    const lim = Number(req.query.limit);
+    if (lim > 0) out.entries = out.entries.slice(-Math.min(500, lim));
+    res.json(out);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 app.get('/health', (req, res) => res.status(200).json({ ok: true }));
 
 const server = app.listen(Number(process.env.PORT) || 3000, () => {
