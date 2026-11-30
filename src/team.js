@@ -192,7 +192,7 @@ class Desk {
       const now = Date.now();
       let fetched = 0; let failed = 0; let seen = 0; let added = 0; let skipped = 0;
       for (const url of urls) {
-        const res = await fetchJson(url, { waitOnBackoff: true }); // 4 s shared GT gap; wait out a 60 s 429 back-off and retry
+        const res = await fetchJson(url, { waitOnBackoff: true }); // shared GT gap; wait out a 60 s 429 back-off and retry
         if (!res.ok || !res.data || !Array.isArray(res.data.data)) { failed++; this.say('SCOUT', `GeckoTerminal call failed: ${res.error || 'bad payload'}`, { url: url.replace('https://api.geckoterminal.com/api/v2', '') }, 'error'); continue; }
         fetched++;
         for (const pool of res.data.data) {

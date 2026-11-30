@@ -31,7 +31,7 @@ const CONFIG = {
     retryDelayMs: 1000,
     backoff429Ms: 60000,  // after HTTP 429, pause that host for 60 s
     hostGapMs: {          // minimum gap between calls to the same host
-      'api.geckoterminal.com': 4000, // 4 s between GT calls; shared by discovery and backfill
+      'api.geckoterminal.com': 6500, // 6.5 s between GT calls (set 30 Nov 20:11 UK); shared by discovery and backfill
       'api.dexscreener.com': 250,
       'api.rugcheck.xyz': 1000,
       'lite-api.jup.ag': 250,
