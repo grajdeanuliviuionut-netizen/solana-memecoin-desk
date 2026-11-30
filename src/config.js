@@ -16,7 +16,7 @@ const CONFIG = {
   },
 
   schedule: {
-    discoveryEveryMs: 15 * 60 * 1000, // Scout: GeckoTerminal discovery (15 min, to stay under GT's rate limit)
+    discoveryEveryMs: 15 * 60 * 1000, // Scout: DexScreener lists + search, plus one GeckoTerminal 24h trending page
     marketEveryMs: 60 * 1000,         // Market Data: DexScreener snapshot + 1-min price sample
     markEveryMs: 15 * 1000,           // Exit Monitor: fresh Jupiter sell quote per open trade
     reviewCheckEveryMs: 60 * 1000,    // how often we check whether the UTC day rolled over
@@ -32,7 +32,7 @@ const CONFIG = {
     backoff429Ms: 60000,  // after HTTP 429, pause that host for 60 s
     hostGapMs: {          // minimum gap between calls to the same host
       'api.geckoterminal.com': 6500, // 6.5 s between GT calls (set 30 Nov 20:11 UK); shared by discovery and backfill
-      'api.dexscreener.com': 250,
+      'api.dexscreener.com': 350, // ~171 calls/min, under the 200/min cap (pair/token group is 300/min)
       'api.rugcheck.xyz': 1000,
       'lite-api.jup.ag': 250,
       'api.x.ai': 0,
@@ -41,10 +41,19 @@ const CONFIG = {
   },
 
   discovery: {
+    // GeckoTerminal is kept only for 24h trending (this URL), fresh 5-min trending pages, and hourly 24h-range candles.
     trendingUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=24h',
     poolsUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/pools?page={page}&sort=h24_volume_usd_desc',
-    poolsPages: 3, // trending + 3 volume pages (was 5; 6 GT calls/cycle was tripping 429s)
-    maxWatchlist: 200,
+    poolsPages: 0, // volume pages retired: they were a main source of GT 429s; discovery lists now come from DexScreener
+    maxWatchlist: 300,
+    // DexScreener discovery (pair/token group 300/min; profile/boost group 60/min — a few calls per 15-min run is fine)
+    dexscreenerSearchUrl: 'https://api.dexscreener.com/latest/dex/search?q={q}',
+    dexscreenerSearch: ['SOL'],
+    dexscreenerLists: [
+      { url: 'https://api.dexscreener.com/token-profiles/latest/v1', source: 'ds-profiles' },
+      { url: 'https://api.dexscreener.com/token-boosts/latest/v1', source: 'ds-boosts' },
+      { url: 'https://api.dexscreener.com/token-boosts/top/v1', source: 'ds-boosts-top' }
+    ],
     dropAfterMs: 6 * 60 * 60 * 1000, // drop coins not seen for 6 hours
     // SOL, stablecoins and liquid-staking tokens are never watched
     skipMints: [
@@ -85,7 +94,9 @@ const CONFIG = {
   },
 
   market: {
+    // Chain-scoped form of latest/dex/tokens (up to 30 mints). token-pairs/v1 is used when a pinned pool is missing.
     dexscreenerUrl: 'https://api.dexscreener.com/tokens/v1/solana/{mints}',
+    dexscreenerTokenPairsUrl: 'https://api.dexscreener.com/token-pairs/v1/solana/{mint}',
     batchSize: 30,                       // mints per DexScreener call
     historyKeepMs: 3 * 60 * 60 * 1000 + 10 * 60 * 1000, // keep a bit over 3 h
     minSampleGapMs: 50 * 1000            // at most one own sample per ~minute
@@ -95,7 +106,7 @@ const CONFIG = {
   // 1-minute candles (real trades, priced in SOL) so the bot is not blind for 3 h
   // after a coin joins the watch list. Set enabled:false to use ONLY own samples.
   historyBackfill: {
-    enabled: true,
+    enabled: false, // GT 1-min candles retired: GT is reserved for hourly 24h-range candles and trending pages. Own 1-min samples still fill history.
     url: 'https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/minute?aggregate=1&limit=200&currency=token&token={mint}',
     maxPerTick: 1, // at most one GT candle call per market tick
     retryAfterMs: 90 * 60 * 1000, // don't retry a failed/ok backfill for 90 min
@@ -303,7 +314,9 @@ const CONFIG = {
       maxHoldMin: 60              // hard cap if it was up at 30 min but never reached +5%
     },
     range: {
-      enabled: true, sizeSol: 0.1, maxRoundTripPct: 0.5, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
+      // Paused 30 Nov 2026 (outside data: buy-the-bottom-20% lost after costs on 7 months of big-meme prices).
+      // Open trades still exit under the usual rules. Set enabled:true to turn it back on. Code is kept.
+      enabled: false, sizeSol: 0.1, maxRoundTripPct: 0.5, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
       minLiquidityUsd: 1000000,
       bottomZonePct: 20,          // price in the bottom 20% of the 24h high-low range
       minRangeWidthPct: 3,        // (high-low)/low >= 3%, so the middle of the range is worth more than the costs
@@ -322,7 +335,7 @@ const CONFIG = {
       takeProfitPct: 3, stopLossPct: -2.5, maxHoldMin: 180   // + exit when price reaches the range middle
     },
     fresh: {
-      enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
+      enabled: true, sizeSol: 0.025, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 0.025 is the smallest size; cost gate ignores network fees (0.0002 SOL would be 0.8% of 0.025 alone)
       minPoolAgeMin: 5, maxPoolAgeMin: 30,
       minLiquidityUsd: 30000,
       minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
@@ -360,6 +373,17 @@ const CONFIG = {
       //       (pump.fun graduations burn 100% of LP; pools made by hand keep it withdrawable)
       //     - bonding curves (pump.fun, Meteora DBC, Raydium LaunchLab): nobody can withdraw -> locked by design
       //     - anything else (Meteora DLMM / DAMM, Raydium AMM v4 / CPMM, Orca, ...): unverified -> no buy
+      // Log RugCheck insider/risk/creator/mutable fields for every fresh candidate. Vetoes stay off until enforceAfter
+      // (deploy + 24 h, 1 Dec 2026 21:30 UK) unless enforce is set true. Serial-creator and fake-volume are log-only.
+      rugcheckVetoes: {
+        enforce: false,
+        enforceAfter: '2026-12-01T21:30:00Z', // 21:30 UK (Europe/London, GMT) on 1 Dec 2026
+        maxCreatorHoldPct: 5,
+        auditKeep: 200,
+        fakeVolumeTxnsPerBuyer: 20, // log-only hint if unique-buyer data exists
+        serialCreatorMinLaunches: 5,
+        serialCreatorDays: 7
+      },
       lpCheck: {
         enabled: true,
         minLockedOrBurnedPct: 90,
@@ -389,4 +413,8 @@ const CONFIG = {
   }
 };
 
+// Alias used by the improvement plan: CONFIG.fresh.rugcheckVetoes === CONFIG.strategies.fresh.rugcheckVetoes
+CONFIG.fresh = CONFIG.strategies.fresh;
+
 module.exports = { CONFIG, SOL_MINT };
+

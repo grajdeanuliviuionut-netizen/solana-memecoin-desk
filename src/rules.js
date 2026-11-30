@@ -191,8 +191,23 @@ function slimRugcheckReport(d, cfg) {
     pubkey: mk.pubkey, marketType: mk.marketType || null,
     lpLockedPct: mk.lp && typeof mk.lp.lpLockedPct === 'number' ? mk.lp.lpLockedPct : null,
     lpTotalSupply: mk.lp && mk.lp.lpTotalSupply != null ? Number(mk.lp.lpTotalSupply) : null }));
+  const risks = (Array.isArray(d.risks) ? d.risks : []).slice(0, 20).map((r) => ({ name: r && r.name || '', level: r && r.level || '', value: r && r.value || '', score: r && r.score != null ? r.score : null }));
+  const nets = Array.isArray(d.insiderNetworks) ? d.insiderNetworks.slice(0, 12).map((n) => ({
+    id: n && n.id != null ? n.id : null, size: n && n.size != null ? Number(n.size) : null,
+    type: (n && n.type) || null, activeAccounts: n && n.activeAccounts != null ? Number(n.activeAccounts) : null
+  })) : [];
+  const creatorTokens = Array.isArray(d.creatorTokens) ? d.creatorTokens.slice(0, 30).map((x) => ({
+    mint: (x && (x.mint || x.address)) || null,
+    createdAt: (x && (x.createdAt || x.created_at || x.detectedAt || x.date)) || null,
+    rugged: Boolean(x && x.rugged)
+  })) : null;
   return { mintAuthority: d.mintAuthority || null, freezeAuthority: d.freezeAuthority || null, rugged: Boolean(d.rugged), score: d.score, score_normalised: d.score_normalised, lpMarkets,
-    topHolders: holders, knownAccounts: keepKnown, poolAddresses: keepPools };
+    topHolders: holders, knownAccounts: keepKnown, poolAddresses: keepPools,
+    creator: d.creator || null, creatorBalance: d.creatorBalance != null ? Number(d.creatorBalance) : null,
+    tokenSupply: d.token && d.token.supply != null ? Number(d.token.supply) : null,
+    tokenMeta: d.tokenMeta ? { mutable: d.tokenMeta.mutable, updateAuthority: d.tokenMeta.updateAuthority || null } : null,
+    graphInsidersDetected: d.graphInsidersDetected != null ? Number(d.graphInsidersDetected) : null,
+    insiderNetworks: nets, risks, creatorTokens };
 }
 
 // Top-10 holder share: raw, and "without pools" (AMM/pool/liquidity/exchange accounts removed).
@@ -237,6 +252,95 @@ function checkSafety(report, cfg) {
   const label = `top10 ${r2(hc.raw)}% raw, ${r2(hc.without)}% without pools`;
   if (hc.without > cfg.maxTop10HolderPct) return { pass: false, reason: `${label} (> ${cfg.maxTop10HolderPct}%)`, numbers };
   return { pass: true, reason: `authorities revoked, not rugged, ${label}`, numbers };
+}
+
+// Creator's share of supply: top-holder row first, else creatorBalance / token.supply (raw units).
+function creatorHoldPct(d) {
+  if (!d || typeof d !== 'object') return null;
+  const creator = typeof d.creator === 'string' && d.creator ? d.creator : null;
+  if (!creator) return null;
+  const holders = Array.isArray(d.topHolders) ? d.topHolders : [];
+  const hit = holders.find((h) => h && (h.address === creator || h.owner === creator));
+  if (hit && Number.isFinite(Number(hit.pct))) return Number(hit.pct);
+  const supply = d.tokenSupply != null ? Number(d.tokenSupply) : (d.token && Number(d.token.supply));
+  const bal = Number(d.creatorBalance);
+  if (Number.isFinite(supply) && supply > 0 && Number.isFinite(bal)) return (bal / supply) * 100;
+  return null;
+}
+
+// Compact RugCheck + market snapshot for a FRESH candidate (team chat, state.freshAudit, /api/fresh-audit).
+function extractFreshAudit(report, market, extra = {}) {
+  const d = report && typeof report === 'object' ? report : {};
+  const nets = Array.isArray(d.insiderNetworks) ? d.insiderNetworks : [];
+  const risks = (Array.isArray(d.risks) ? d.risks : []).map((r) => ({ name: (r && r.name) || '', level: (r && r.level) || '', value: (r && r.value) || '' }));
+  const mutable = d.tokenMeta && typeof d.tokenMeta.mutable === 'boolean' ? d.tokenMeta.mutable
+    : (d.mutable == null ? null : Boolean(d.mutable));
+  const creator = typeof d.creator === 'string' && d.creator ? d.creator : null;
+  const hold = creatorHoldPct(d);
+  const sizes = nets.map((n) => Number(n && n.size) || 0);
+  const txns1h = market ? (Number(market.buys1h) || 0) + (Number(market.sells1h) || 0) : null;
+  const uniq = market && (market.buyers1h != null ? Number(market.buyers1h) : (market.uniqueBuyers != null ? Number(market.uniqueBuyers) : (market.buyers != null ? Number(market.buyers) : null)));
+  const fakeVolume = {};
+  if (Number.isFinite(uniq) && uniq > 0 && Number.isFinite(txns1h) && txns1h > 0) {
+    fakeVolume.uniqueBuyers = uniq;
+    fakeVolume.txns = txns1h;
+    fakeVolume.txnsPerBuyer = r2(txns1h / uniq);
+  } else {
+    fakeVolume.hint = 'no unique-buyer field on this snapshot (DexScreener pairs do not include it; TODO if a cheap feed appears)';
+    if (market) { fakeVolume.txns1h = txns1h; fakeVolume.volume1h = market.volume1h != null ? Number(market.volume1h) : null; }
+  }
+  const ct = Array.isArray(d.creatorTokens) ? d.creatorTokens : null;
+  const serial = { source: 'rugcheck.creatorTokens', launches: ct ? ct.length : null, recent7d: null, note: null };
+  if (!ct) serial.note = 'TODO: cached on-chain lookup when RugCheck omits creatorTokens';
+  else {
+    const weekAgo = Date.now() - 7 * 86400e3;
+    const dates = ct.map((x) => Date.parse((x && (x.createdAt || x.created_at || x.detectedAt || x.date)) || '')).filter((x) => Number.isFinite(x));
+    serial.recent7d = dates.length ? dates.filter((x) => x >= weekAgo).length : null;
+    if (serial.recent7d == null) serial.note = 'creatorTokens has no dates; logged count only; on-chain 7-day lookup is TODO';
+  }
+  const wouldVeto = [];
+  if ((d.graphInsidersDetected != null && Number(d.graphInsidersDetected) > 0) || sizes.some((x) => x > 0)) wouldVeto.push('insiders detected');
+  if (risks.some((r) => String(r.level).toLowerCase() === 'danger')) wouldVeto.push("risk level 'danger'");
+  if (mutable === true) wouldVeto.push('mutable metadata');
+  if (hold != null && hold > 5) wouldVeto.push(`creator holds ${r2(hold)}% (> 5%)`);
+  const wouldNote = [];
+  if (serial.recent7d != null && serial.recent7d >= 5) wouldNote.push(`serial creator ${serial.recent7d} launches in 7d (log-only)`);
+  else if (serial.launches != null && serial.launches >= 5 && serial.recent7d == null) wouldNote.push(`serial creator ${serial.launches} known launches, dates unknown (log-only)`);
+  if (fakeVolume.txnsPerBuyer != null && fakeVolume.txnsPerBuyer >= 20) wouldNote.push(`fake-volume hint ${fakeVolume.txnsPerBuyer} tx/buyer (log-only)`);
+  return Object.assign({
+    graphInsidersDetected: d.graphInsidersDetected != null ? Number(d.graphInsidersDetected) : null,
+    insiderNetworks: { count: nets.length, sizes },
+    risks,
+    creator,
+    creatorHoldPct: hold == null ? null : r2(hold),
+    mutableMetadata: mutable,
+    fakeVolume,
+    serialCreator: serial,
+    wouldVeto,
+    wouldNote,
+    wouldVetoText: wouldVeto.length ? wouldVeto.map((r) => 'would veto: ' + r).join('; ') : 'would pass new rug checks'
+  }, extra);
+}
+
+// enforce=true, or now is at/after enforceAfter (deploy + 24 h). Until then the checks are log-only and do not block buys.
+function freshRugVetoesActive(freshCfg, now = Date.now()) {
+  const v = freshCfg && (freshCfg.rugcheckVetoes || (freshCfg.enforceAfter || freshCfg.enforce != null ? freshCfg : null));
+  if (!v) return false;
+  if (v.enforce === true) return true;
+  const at = v.enforceAfter ? Date.parse(v.enforceAfter) : NaN;
+  return Number.isFinite(at) && now >= at;
+}
+
+function checkFreshRugVetoes(audit, cfg) {
+  const maxHold = (cfg && cfg.maxCreatorHoldPct) != null ? cfg.maxCreatorHoldPct : 5;
+  const reasons = [];
+  if (!audit) return { pass: true, reasons, reason: 'audit missing' };
+  if ((audit.graphInsidersDetected != null && audit.graphInsidersDetected > 0)
+    || (audit.insiderNetworks && (audit.insiderNetworks.count > 0) && (audit.insiderNetworks.sizes || []).some((x) => x > 0))) reasons.push('insiders detected');
+  if ((audit.risks || []).some((r) => String(r.level).toLowerCase() === 'danger')) reasons.push("risk level 'danger'");
+  if (audit.mutableMetadata === true) reasons.push('mutable metadata');
+  if (audit.creatorHoldPct != null && audit.creatorHoldPct > maxHold) reasons.push(`creator holds ${audit.creatorHoldPct}% (> ${maxHold}%)`);
+  return { pass: reasons.length === 0, reasons, reason: reasons.join('; ') };
 }
 
 // ---------- 8. Cost (Cost Checker, Jupiter quotes) ----------
@@ -291,5 +395,6 @@ function chiefDecide(reports, required) {
 module.exports = {
   priceNear, windowHigh, windowLow, coverageMin,
   checkUniverse, checkTrend, checkPullback, checkBounce, checkMomentum, checkHygiene, checkRiskLimits,
-  checkSafety, slimRugcheckReport, holderConcentration, checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
+  checkSafety, slimRugcheckReport, holderConcentration, creatorHoldPct, extractFreshAudit, freshRugVetoesActive, checkFreshRugVetoes,
+  checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
 };

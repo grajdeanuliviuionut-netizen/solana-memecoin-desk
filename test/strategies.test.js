@@ -156,8 +156,10 @@ function stubFetch(opts) {
     const u = String(url); seen.push(u);
     if (u.includes('rugcheck')) {
       const mint = /tokens\/([^/]+)\/report/.exec(u)[1];
-      return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })),
-        markets: [{ pubkey: `Pool-${mint}`, marketType: 'pump_fun_amm', lp: { lpLockedPct: opts.lpPct ? opts.lpPct(mint) : 100, lpTotalSupply: 1000 } }] }) };
+      const base = { mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })),
+        markets: [{ pubkey: `Pool-${mint}`, marketType: 'pump_fun_amm', lp: { lpLockedPct: opts.lpPct ? opts.lpPct(mint) : 100, lpTotalSupply: 1000 } }],
+        graphInsidersDetected: 0, insiderNetworks: [], risks: [], tokenMeta: { mutable: false }, creator: null };
+      return { status: 200, ok: true, json: async () => (opts.rugcheck ? opts.rugcheck(mint, base) : base) };
     }
     if (opts.rpc && u.includes('mainnet-beta')) return opts.rpc(init);
     if (u.includes('inputMint=So111')) {
@@ -170,6 +172,12 @@ function stubFetch(opts) {
   return { f, seen };
 }
 const sig = (reason) => ({ pass: true, stage: 'signal', reason, numbers: { rangeMid: 1.05 } });
+
+async function withRangeOn(fn) {
+  const prev = CONFIG.strategies.range.enabled;
+  CONFIG.strategies.range.enabled = true;
+  try { return await fn(); } finally { CONFIG.strategies.range.enabled = prev; }
+}
 
 async function withDesk(fn, sellRatio = () => 0.996, extra = {}) {
   http._resetForTests();
@@ -191,24 +199,29 @@ test('wallet: the four strategies share ONE paper wallet; sizes, cost caps and r
     await desk.chiefConsider({ mint: 'FlushMint1', strategy: 'flush', signal: sig('flush ok') });
     assert.equal(state.openTrades.length, 2, JSON.stringify(state.decisions));
     const fresh = state.openTrades.find((t) => t.strategy === 'fresh');
-    assert.equal(fresh.sizeSol, 0.05);
-    assert.ok(seen.some((u) => u.includes('amount=50000000')), 'fresh buy quote is for 0.05 SOL');
+    assert.equal(fresh.sizeSol, 0.025);
+    assert.ok(seen.some((u) => u.includes('amount=25000000')), 'fresh buy quote is for 0.025 SOL');
     assert.equal(state.openTrades.find((t) => t.strategy === 'flush').sizeSol, 0.1);
     // range: same 0.4% round trip but range's own 0.5% cap passes; a 0.6% round trip fails range (cap 0.5%)
-    await withDesk(async (d2) => {
-      d2.add('RangeMint2');
-      await d2.desk.chiefConsider({ mint: 'RangeMint2', strategy: 'range', signal: sig('range ok') });
-      assert.equal(d2.state.openTrades.length, 0);
-      assert.match(d2.state.decisions[d2.state.decisions.length - 1].reason, /COST vetoed.*> 0.5%/);
-    }, () => 0.994);
+    await withRangeOn(async () => {
+      await withDesk(async (d2) => {
+        d2.add('RangeMint2');
+        await d2.desk.chiefConsider({ mint: 'RangeMint2', strategy: 'range', signal: sig('range ok') });
+        assert.equal(d2.state.openTrades.length, 0);
+        assert.match(d2.state.decisions[d2.state.decisions.length - 1].reason, /COST vetoed.*> 0.5%/);
+      }, () => 0.994);
+    });
     // flush accepts 0.6% (cap 0.8%) – shown by the flush trade opened above at 0.4%; per-strategy results:
     const st = desk.status();
     assert.equal(st.wallet.startBalanceSol, 2);
     assert.equal(st.strategies.fresh.openTrades, 1);
     assert.equal(st.strategies.flush.openTrades, 1);
     assert.equal(st.strategies.range.openTrades, 0);
-    assert.equal(st.strategies.fresh.sizeSol, 0.05);
+    assert.equal(st.strategies.fresh.sizeSol, 0.025);
     assert.equal(st.strategies.range.maxRoundTripPct, 0.5);
+    assert.equal(st.strategies.range.enabled, false);
+    assert.equal(st.strategies.range.buying.allowed, false);
+    assert.equal(st.strategies.range.buying.reason, 'disabled');
     assert.ok(['pullback', 'flush', 'range', 'fresh'].every((k) => st.strategies[k]));
   });
 });
@@ -229,8 +242,10 @@ test('wallet: shared max 3 open across strategies; a 3-loss streak pauses only t
     add('FlushMintX'); add('RangeMintA'); add('RangeMintB'); add('FreshMintC'); add('FreshMintD');
     await desk.chiefConsider({ mint: 'FlushMintX', strategy: 'flush', signal: sig('flush ok') });
     assert.match(state.decisions[state.decisions.length - 1].reason, /RISK vetoed: strategy loss-streak pause/);
-    await desk.chiefConsider({ mint: 'RangeMintA', strategy: 'range', signal: sig('range ok') });
-    await desk.chiefConsider({ mint: 'RangeMintB', strategy: 'range', signal: sig('range ok') });
+    await withRangeOn(async () => {
+      await desk.chiefConsider({ mint: 'RangeMintA', strategy: 'range', signal: sig('range ok') });
+      await desk.chiefConsider({ mint: 'RangeMintB', strategy: 'range', signal: sig('range ok') });
+    });
     await desk.chiefConsider({ mint: 'FreshMintC', strategy: 'fresh', signal: sig('fresh ok') });
     assert.equal(state.openTrades.length, 3);
     await desk.chiefConsider({ mint: 'FreshMintD', strategy: 'fresh', signal: sig('fresh ok') });
@@ -263,7 +278,7 @@ test('fresh in the desk: half sold at +15% with its own quote, the rest trails a
     const c = state.closedTrades[state.closedTrades.length - 1];
     assert.equal(c.exitReason, 'TRAIL_STOP');
     assert.ok(Math.abs(c.feesSol - 0.0003) < 1e-12);
-    const expected = 0.025 * 1.25 + 0.025 * 1.15 - 0.0003 - 0.05;
+    const expected = 0.0125 * 1.25 + 0.0125 * 1.15 - 0.0003 - 0.025;
     assert.ok(Math.abs(c.pnlSol - expected) < 1e-6, `${c.pnlSol} vs ${expected}`);
     const csv = tradesToCsv([c]).trim().split('\n');
     assert.match(csv[0], /^coin,strategy,/); assert.match(csv[0], /,legacy,partial_sells,partial_sell_sol,/);
@@ -294,7 +309,7 @@ test('test start: earlier trades are tagged legacy and left out of the per-strat
 });
 
 test('signals: entry-rule passes are counted per strategy (scan passes + new episodes), with an hourly bucket', async () => {
-  await withDesk(async ({ desk, state }) => {
+  await withRangeOn(async () => await withDesk(async ({ desk, state }) => {
     const now = Date.now();
     const mintR = 'RangeSig1'; const mintF = 'FreshSig1';
     state.watchlist[mintR] = { mint: mintR, symbol: 'RNG', lastSeen: now, sources: [] };
@@ -318,7 +333,7 @@ test('signals: entry-rule passes are counted per strategy (scan passes + new epi
     const st = desk.status();
     assert.equal(st.strategies.range.signals.scanPasses, 2);
     assert.equal(st.strategies.fresh.signals.episodes, 1);
-  });
+  }));
 });
 
 test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, never touches size, cost caps or risk', async () => {
@@ -345,7 +360,7 @@ test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, n
     assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 30000);
     assert.equal(CONFIG.entry.minLiquidityUsd, 80000);
     assert.equal(CONFIG.strategies.range.maxRoundTripPct, 0.5);
-    assert.equal(CONFIG.strategies.fresh.sizeSol, 0.05);
+    assert.equal(CONFIG.strategies.fresh.sizeSol, 0.025);
     assert.equal(CONFIG.risk.maxOpenTrades, 3);
     assert.ok(state.chat.some((m) => /\[fresh\] Loosened one step: .*minTxns 150 → 125/.test(m.text)));
     assert.equal(state.tuner.byStrategy.fresh.overrides.minTxns, 100);
@@ -740,4 +755,71 @@ test('FRESH cycle 2: discovery adds only verified canonical graduates; market da
     const safetyMsg = st.chat.filter((m) => m.from === 'SAFETY' && /LP/.test(m.text)).pop();
     assert.ok(safetyMsg && /100% of the LP|LP 100|locked\/burned/.test(safetyMsg.text), safetyMsg && safetyMsg.text);
   } finally { globalThis.fetch = real; http._resetForTests(); }
+});
+
+test('RANGE is switched off: no new paper buys, open trades would still be marked; status shows disabled', async () => {
+  assert.equal(CONFIG.strategies.range.enabled, false);
+  await withDesk(async ({ desk, state, add }) => {
+    add('RangeOff1');
+    await desk.chiefConsider({ mint: 'RangeOff1', strategy: 'range', signal: sig('range ok') });
+    assert.equal(state.openTrades.length, 0);
+    assert.match(state.decisions[state.decisions.length - 1].reason, /switched off/);
+    const st = desk.status();
+    assert.equal(st.strategies.range.enabled, false);
+    assert.equal(st.strategies.range.buying.reason, 'disabled');
+  });
+});
+
+test('FRESH audit: RugCheck fields are logged; vetoes stay off until enforceAfter; then they block', async () => {
+  const R = require('../src/rules');
+  const dirty = (mint, base) => Object.assign({}, base, {
+    creator: 'Creator11111111111111111111111111111111111',
+    creatorBalance: 600, token: { supply: 10000 },
+    graphInsidersDetected: 4,
+    insiderNetworks: [{ id: 'n1', size: 6, type: 'trade', activeAccounts: 3 }],
+    risks: [{ name: 'Bundle', level: 'danger', value: '' }, { name: 'Mutable metadata', level: 'warn', value: '' }],
+    tokenMeta: { mutable: true },
+    creatorTokens: [{ mint: 'Old1', createdAt: '2026-11-29T00:00:00Z' }, { mint: 'Old2', createdAt: '2026-11-28T00:00:00Z' }]
+  });
+  const audit = R.extractFreshAudit(dirty('M', {}), { buys1h: 200, sells1h: 50, buyers1h: 5, volume1h: 8000 });
+  assert.equal(audit.graphInsidersDetected, 4);
+  assert.equal(audit.insiderNetworks.count, 1);
+  assert.deepEqual(audit.insiderNetworks.sizes, [6]);
+  assert.equal(audit.mutableMetadata, true);
+  assert.equal(audit.creatorHoldPct, 6);
+  assert.equal(audit.fakeVolume.txnsPerBuyer, 50); // 250 tx / 5 buyers
+  assert.ok(audit.wouldVeto.includes('insiders detected'));
+  assert.ok(audit.wouldVeto.some((x) => /danger/.test(x)));
+  assert.ok(audit.wouldVeto.includes('mutable metadata'));
+  assert.ok(audit.wouldVeto.some((x) => /creator holds/.test(x)));
+  assert.ok(/would veto:/.test(audit.wouldVetoText));
+  assert.equal(R.freshRugVetoesActive(CONFIG.strategies.fresh, Date.parse('2026-12-01T21:29:00Z')), false);
+  assert.equal(R.freshRugVetoesActive(CONFIG.strategies.fresh, Date.parse('2026-12-01T21:30:00Z')), true);
+  assert.equal(R.checkFreshRugVetoes(audit, CONFIG.strategies.fresh.rugcheckVetoes).pass, false);
+
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshAudit1');
+    await desk.chiefConsider({ mint: 'FreshAudit1', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 1, 'log-only mode must not block the buy: ' + JSON.stringify(state.decisions.slice(-1)));
+    assert.equal(state.freshAudit.length, 1);
+    assert.match(state.chat.map((m) => m.text).join('\n'), /FRESH audit FreshA|FRESH audit Fres/);
+    assert.match(state.chat.map((m) => m.text).join('\n'), /would veto:/);
+    const st = desk.status();
+    assert.equal(st.freshAudit.active, false);
+    assert.equal(st.freshAudit.count, 1);
+    assert.equal(desk.freshAuditStatus().entries[0].graphInsidersDetected, 4);
+  }, () => 0.996, { rugcheck: dirty });
+
+  const prev = CONFIG.strategies.fresh.rugcheckVetoes.enforce;
+  CONFIG.strategies.fresh.rugcheckVetoes.enforce = true;
+  try {
+    await withDesk(async ({ desk, state, add }) => {
+      add('FreshAudit2');
+      await desk.chiefConsider({ mint: 'FreshAudit2', strategy: 'fresh', signal: sig('fresh ok') });
+      assert.equal(state.openTrades.length, 0);
+      assert.match(state.decisions[state.decisions.length - 1].reason, /fresh rug checks/);
+    }, () => 0.996, { rugcheck: dirty });
+  } finally {
+    CONFIG.strategies.fresh.rugcheckVetoes.enforce = prev;
+  }
 });
