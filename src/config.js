@@ -335,7 +335,7 @@ const CONFIG = {
       takeProfitPct: 3, stopLossPct: -2.5, maxHoldMin: 180   // + exit when price reaches the range middle
     },
     fresh: {
-      enabled: true, sizeSol: 0.025, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 0.025 is the smallest size; cost gate ignores network fees (0.0002 SOL would be 0.8% of 0.025 alone)
+      enabled: true, sizeSol: 0.025, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees); 0.0002 SOL is 0.8% of 0.025 alone
       minPoolAgeMin: 5, maxPoolAgeMin: 30,
       minLiquidityUsd: 30000,
       minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)

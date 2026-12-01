@@ -218,12 +218,69 @@ test('wallet: the four strategies share ONE paper wallet; sizes, cost caps and r
     assert.equal(st.strategies.flush.openTrades, 1);
     assert.equal(st.strategies.range.openTrades, 0);
     assert.equal(st.strategies.fresh.sizeSol, 0.025);
+    assert.equal(st.strategies.fresh.maxRoundTripPct, 2.5);
     assert.equal(st.strategies.range.maxRoundTripPct, 0.5);
+    assert.equal(st.strategies.flush.maxRoundTripPct, 0.8);
+    assert.equal(st.strategies.pullback.maxRoundTripPct, 0.8);
     assert.equal(st.strategies.range.enabled, false);
     assert.equal(st.strategies.range.buying.allowed, false);
     assert.equal(st.strategies.range.buying.reason, 'disabled');
     assert.ok(['pullback', 'flush', 'range', 'fresh'].every((k) => st.strategies[k]));
   });
+});
+
+test('FRESH has its own 2.5% all-in cost cap (quote + network fees); other strategies stay on quote-only 0.8% / 0.5%', async () => {
+  const R = require('../src/rules');
+  const fee = CONFIG.paper.networkFeeSolPerSwap;
+  assert.equal(CONFIG.strategies.fresh.maxRoundTripPct, 2.5);
+  assert.equal(CONFIG.strategies.fresh.includeNetworkFeesInRoundTrip, true);
+  assert.equal(CONFIG.strategies.fresh.sizeSol, 0.025);
+  assert.equal(CONFIG.strategies.pullback.maxRoundTripPct, 0.8);
+  assert.equal(CONFIG.strategies.flush.maxRoundTripPct, 0.8);
+  assert.equal(CONFIG.strategies.range.maxRoundTripPct, 0.5);
+  assert.equal(CONFIG.cost.maxRoundTripPct, 0.8);
+  assert.equal(CONFIG.cost.includeNetworkFeesInRoundTrip, false);
+
+  const freshCost = Object.assign({}, CONFIG.cost, {
+    maxRoundTripPct: CONFIG.strategies.fresh.maxRoundTripPct,
+    includeNetworkFeesInRoundTrip: CONFIG.strategies.fresh.includeNetworkFeesInRoundTrip
+  });
+  const buy = 25_000_000; // 0.025 SOL
+  // 1.6% quote + 0.8% fees = 2.4% all-in, under 2.5%
+  assert.equal(R.checkCost(buy, Math.floor(buy * 0.984), freshCost, fee).pass, true);
+  // 1.8% quote + 0.8% fees = 2.6% all-in, over 2.5%
+  const dear = R.checkCost(buy, Math.floor(buy * 0.982), freshCost, fee);
+  assert.equal(dear.pass, false);
+  assert.match(dear.reason, /> 2\.5%/);
+
+  // Flush still gates on the quote only: 0.9% fails the 0.8% cap; 0.8% still passes (fees are not in the gate)
+  const flushCost = Object.assign({}, CONFIG.cost, { maxRoundTripPct: CONFIG.strategies.flush.maxRoundTripPct });
+  assert.equal(R.checkCost(1e8, 0.991e8, flushCost, fee).pass, false);
+  assert.equal(R.checkCost(1e8, 0.992e8, flushCost, fee).pass, true);
+
+  // A 1.6% quote would have failed the old 0.8% cap; with the 2.5% all-in cap the trade opens
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshMintCap');
+    await desk.chiefConsider({ mint: 'FreshMintCap', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 1, JSON.stringify(state.decisions));
+    assert.equal(state.openTrades[0].entry.maxRoundTripPct, 2.5);
+  }, () => 0.984);
+
+  // 1.8% quote + 0.8% fees = 2.6% all-in, vetoed
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshMintDear');
+    await desk.chiefConsider({ mint: 'FreshMintDear', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 0);
+    assert.match(state.decisions[state.decisions.length - 1].reason, /COST vetoed.*> 2\.5%/);
+  }, () => 0.982);
+
+  // Flush is unchanged: a 0.9% quote is still vetoed at the 0.8% quote-only cap
+  await withDesk(async ({ desk, state, add }) => {
+    add('FlushMintDear');
+    await desk.chiefConsider({ mint: 'FlushMintDear', strategy: 'flush', signal: sig('flush ok') });
+    assert.equal(state.openTrades.length, 0);
+    assert.match(state.decisions[state.decisions.length - 1].reason, /COST vetoed.*> 0\.8%/);
+  }, () => 0.991);
 });
 
 test('wallet: shared max 3 open across strategies; a 3-loss streak pauses only that strategy', async () => {

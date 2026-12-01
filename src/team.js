@@ -878,7 +878,7 @@ class Desk {
           else this.agentError('COST', `Jupiter sell quote: ${sq.error || 'no outAmount'}`);
         } else this.agentError('COST', `Jupiter buy quote: ${b.error || 'no outAmount'}`);
         cost = pinFail ? { pass: false, reason: pinFail, numbers: { pinnedPool: pin } }
-          : R.checkCost(lamports, sellOutLamports, Object.assign({}, CONFIG.cost, { maxRoundTripPct: sc.maxRoundTripPct ?? CONFIG.cost.maxRoundTripPct }), CONFIG.paper.networkFeeSolPerSwap);
+          : R.checkCost(lamports, sellOutLamports, Object.assign({}, CONFIG.cost, { maxRoundTripPct: sc.maxRoundTripPct ?? CONFIG.cost.maxRoundTripPct, includeNetworkFeesInRoundTrip: sc.includeNetworkFeesInRoundTrip ?? CONFIG.cost.includeNetworkFeesInRoundTrip }), CONFIG.paper.networkFeeSolPerSwap);
         this.agent('COST', { status: buyQuote && sellOutLamports ? 'idle' : 'error', runs: s.agents.COST.runs + 1 });
         ok = add('COST', cost, buyQuote ? { tokensOut: buyQuote.outAmount, priceImpactPct: buyQuote.priceImpactPct } : {});
       }
