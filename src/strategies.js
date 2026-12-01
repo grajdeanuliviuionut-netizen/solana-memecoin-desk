@@ -206,7 +206,7 @@ function decideExitRange(trade, pnlPct, cfg, now, maxQuoteFailures, priceNow) {
   return { exit: false, reason: null };
 }
 
-// FRESH: before the partial: stop -10% / sell half at +15%; after: trail the rest 10 points off its own peak.
+// FRESH: before the partial: profit lock (once +5%, sell at <= +1%), stop -10% / sell half at +15%; after: trail the rest 10 points off its own peak.
 // legPct = % of the part still held vs its cost basis; trade.legPeakPct = its peak.
 function decideExitFresh(trade, pnlPct, legPct, cfg, now, maxQuoteFailures) {
   const heldMin = (now - trade.openedAt) / MIN;
@@ -214,6 +214,10 @@ function decideExitFresh(trade, pnlPct, legPct, cfg, now, maxQuoteFailures) {
   if (!isNum(pnlPct)) return { exit: false, reason: null };
   const partialDone = (trade.partials || []).length > 0;
   if (!partialDone) {
+    // Profit lock (quoted after-cost P&L): once +lockArmPct was reached, sell at <= +lockFloorPct.
+    if (isNum(cfg.lockArmPct) && isNum(trade.peakPnlPct) && trade.peakPnlPct >= cfg.lockArmPct && pnlPct <= cfg.lockFloorPct) {
+      return { exit: true, reason: 'PROFIT_LOCK', note: `peak +${r2(trade.peakPnlPct)}% (>= +${cfg.lockArmPct}%), now ${r2(pnlPct)}% <= +${cfg.lockFloorPct}%` };
+    }
     if (pnlPct <= cfg.stopLossPct) return { exit: true, reason: 'STOP_LOSS', note: `P&L ${r2(pnlPct)}% <= ${cfg.stopLossPct}%` };
     if (pnlPct >= cfg.partialAtPct) return { exit: false, partial: true, reason: 'PARTIAL_TP', note: `P&L ${r2(pnlPct)}% >= +${cfg.partialAtPct}%: selling half` };
   } else if (isNum(legPct)) {

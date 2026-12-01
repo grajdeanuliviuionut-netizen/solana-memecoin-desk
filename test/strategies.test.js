@@ -134,11 +134,17 @@ test('fresh discovery: GeckoTerminal new pools are parsed and filtered (age, res
   assert.equal(S.freshFromGtPool(pool(3, 5000), NOW, FR), null);
 });
 
-test('fresh exits: -10% stop, half sold at +15%, the rest trails 10 points off its peak, 45-min cap', () => {
-  const t = (heldMin, extra = {}) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0, sizeSol: 0.05, ...extra });
+test('fresh exits: profit lock once +5% then sell at <= +1%, -10% stop, half sold at +15%, trail, 45-min cap', () => {
+  const t = (heldMin, extra = {}) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0, sizeSol: 0.025, ...extra });
+  assert.equal(FR.lockArmPct, 5); assert.equal(FR.lockFloorPct, 1);
+  // Armed lock: peaked +7.24% (like INF / 42), now +1% or worse -> PROFIT_LOCK, including a later -12% print
+  assert.equal(S.decideExitFresh(t(1, { peakPnlPct: 7.24 }), 1, null, FR, NOW, 6).reason, 'PROFIT_LOCK');
+  assert.equal(S.decideExitFresh(t(1, { peakPnlPct: 7.24 }), -12, null, FR, NOW, 6).reason, 'PROFIT_LOCK');
+  assert.equal(S.decideExitFresh(t(1, { peakPnlPct: 7.24 }), 1.1, null, FR, NOW, 6).exit, false); // still above the floor
+  assert.equal(S.decideExitFresh(t(1, { peakPnlPct: 4.9 }), 0.5, null, FR, NOW, 6).exit, false); // never armed
   assert.equal(S.decideExitFresh(t(2), -10, null, FR, NOW, 6).reason, 'STOP_LOSS');
-  const half = S.decideExitFresh(t(2), 15, null, FR, NOW, 6);
-  assert.equal(half.partial, true); assert.equal(half.exit, false);
+  const half = S.decideExitFresh(t(2, { peakPnlPct: 15 }), 15, null, FR, NOW, 6);
+  assert.equal(half.partial, true); assert.equal(half.exit, false); // +15% takes the partial, not the lock
   const after = t(10, { partials: [{ sol: 0.0287 }], legPeakPct: 30 });
   assert.equal(S.decideExitFresh(after, 18, 21, FR, NOW, 6).exit, false);          // 9 points off the peak
   assert.equal(S.decideExitFresh(after, 16, 20, FR, NOW, 6).reason, 'TRAIL_STOP'); // 10 points off
@@ -827,8 +833,9 @@ test('RANGE is switched off: no new paper buys, open trades would still be marke
   });
 });
 
-test('FRESH audit: RugCheck fields are logged; vetoes stay off until enforceAfter; then they block', async () => {
+test('FRESH audit: RugCheck fields are logged; vetoes (including serial creator) are on and they block', async () => {
   const R = require('../src/rules');
+  assert.equal(CONFIG.strategies.fresh.rugcheckVetoes.enforce, true);
   const dirty = (mint, base) => Object.assign({}, base, {
     creator: 'Creator11111111111111111111111111111111111',
     creatorBalance: 600, token: { supply: 10000 },
@@ -850,33 +857,59 @@ test('FRESH audit: RugCheck fields are logged; vetoes stay off until enforceAfte
   assert.ok(audit.wouldVeto.includes('mutable metadata'));
   assert.ok(audit.wouldVeto.some((x) => /creator holds/.test(x)));
   assert.ok(/would veto:/.test(audit.wouldVetoText));
-  assert.equal(R.freshRugVetoesActive(CONFIG.strategies.fresh, Date.parse('2026-12-01T21:29:00Z')), false);
-  assert.equal(R.freshRugVetoesActive(CONFIG.strategies.fresh, Date.parse('2026-12-01T21:30:00Z')), true);
+  assert.equal(R.freshRugVetoesActive(CONFIG.strategies.fresh, Date.parse('2026-12-01T12:00:00Z')), true);
+  const prevEnf = CONFIG.strategies.fresh.rugcheckVetoes.enforce;
+  CONFIG.strategies.fresh.rugcheckVetoes.enforce = false;
+  try {
+    assert.equal(R.freshRugVetoesActive(CONFIG.strategies.fresh, Date.parse('2026-12-01T21:29:00Z')), false);
+    assert.equal(R.freshRugVetoesActive(CONFIG.strategies.fresh, Date.parse('2026-12-01T21:30:00Z')), true);
+  } finally { CONFIG.strategies.fresh.rugcheckVetoes.enforce = prevEnf; }
   assert.equal(R.checkFreshRugVetoes(audit, CONFIG.strategies.fresh.rugcheckVetoes).pass, false);
 
+  // Serial creator alone (like PEGE: 13 launches in 7d, otherwise clean) is a veto
+  const serialOnly = (mint, base) => Object.assign({}, base, {
+    creator: 'Creator22222222222222222222222222222222222',
+    graphInsidersDetected: 0, insiderNetworks: [], risks: [], tokenMeta: { mutable: false },
+    creatorTokens: Array.from({ length: 13 }, (_, i) => ({ mint: 'Old' + i, createdAt: '2026-11-28T00:00:00Z' }))
+  });
+  const pegeLike = R.extractFreshAudit(serialOnly('P', {}), { buys1h: 200, sells1h: 50, buyers1h: 80 });
+  assert.ok(pegeLike.wouldVeto.some((x) => /serial creator 13 launches in 7d/.test(x)));
+  assert.equal(R.checkFreshRugVetoes(pegeLike, CONFIG.strategies.fresh.rugcheckVetoes).pass, false);
+  assert.match(R.checkFreshRugVetoes(pegeLike, CONFIG.strategies.fresh.rugcheckVetoes).reason, /serial creator 13/);
+
   await withDesk(async ({ desk, state, add }) => {
-    add('FreshAudit1');
-    await desk.chiefConsider({ mint: 'FreshAudit1', strategy: 'fresh', signal: sig('fresh ok') });
-    assert.equal(state.openTrades.length, 1, 'log-only mode must not block the buy: ' + JSON.stringify(state.decisions.slice(-1)));
-    assert.equal(state.freshAudit.length, 1);
+    add('FreshAudit2');
+    await desk.chiefConsider({ mint: 'FreshAudit2', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 0, JSON.stringify(state.decisions.slice(-1)));
+    assert.match(state.decisions[state.decisions.length - 1].reason, /fresh rug checks/);
     assert.match(state.chat.map((m) => m.text).join('\n'), /FRESH audit FreshA|FRESH audit Fres/);
-    assert.match(state.chat.map((m) => m.text).join('\n'), /would veto:/);
-    const st = desk.status();
-    assert.equal(st.freshAudit.active, false);
-    assert.equal(st.freshAudit.count, 1);
-    assert.equal(desk.freshAuditStatus().entries[0].graphInsidersDetected, 4);
+    assert.equal(desk.status().freshAudit.active, true);
   }, () => 0.996, { rugcheck: dirty });
 
-  const prev = CONFIG.strategies.fresh.rugcheckVetoes.enforce;
-  CONFIG.strategies.fresh.rugcheckVetoes.enforce = true;
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshSerial');
+    await desk.chiefConsider({ mint: 'FreshSerial', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 0, JSON.stringify(state.decisions.slice(-1)));
+    assert.match(state.decisions[state.decisions.length - 1].reason, /serial creator/);
+  }, () => 0.996, { rugcheck: serialOnly });
+
+  // Log-only mode still records the audit and does not block when enforce is off and now < enforceAfter
+  const vc = CONFIG.strategies.fresh.rugcheckVetoes;
+  const prevAfter = vc.enforceAfter;
+  vc.enforce = false;
+  vc.enforceAfter = '2099-01-01T00:00:00Z';
   try {
     await withDesk(async ({ desk, state, add }) => {
-      add('FreshAudit2');
-      await desk.chiefConsider({ mint: 'FreshAudit2', strategy: 'fresh', signal: sig('fresh ok') });
-      assert.equal(state.openTrades.length, 0);
-      assert.match(state.decisions[state.decisions.length - 1].reason, /fresh rug checks/);
+      add('FreshAudit1');
+      await desk.chiefConsider({ mint: 'FreshAudit1', strategy: 'fresh', signal: sig('fresh ok') });
+      assert.equal(state.openTrades.length, 1, 'log-only mode must not block the buy: ' + JSON.stringify(state.decisions.slice(-1)));
+      assert.equal(state.freshAudit.length, 1);
+      assert.match(state.chat.map((m) => m.text).join('\n'), /would veto:/);
+      assert.equal(desk.status().freshAudit.active, false);
+      assert.equal(desk.freshAuditStatus().entries[0].graphInsidersDetected, 4);
     }, () => 0.996, { rugcheck: dirty });
   } finally {
-    CONFIG.strategies.fresh.rugcheckVetoes.enforce = prev;
+    vc.enforce = true;
+    vc.enforceAfter = prevAfter;
   }
 });

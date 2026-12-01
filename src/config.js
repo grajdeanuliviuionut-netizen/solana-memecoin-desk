@@ -55,6 +55,10 @@ const CONFIG = {
       { url: 'https://api.dexscreener.com/token-boosts/top/v1', source: 'ds-boosts-top' }
     ],
     dropAfterMs: 6 * 60 * 60 * 1000, // drop coins not seen for 6 hours
+    // Coins still priced with a SOL pair and at least this liquidity have lastSeen refreshed
+    // on every market snapshot, so they are not dropped just because they fell off a DexScreener
+    // boost/trending list. The watch list shrank 192 -> 133 in ~15 h (1 Dec) under the 6 h rule.
+    keepMinLiquidityUsd: 80000, // same floor as the pullback universe
     // SOL, stablecoins and liquid-staking tokens are never watched
     skipMints: [
       SOL_MINT,
@@ -373,11 +377,14 @@ const CONFIG = {
       //       (pump.fun graduations burn 100% of LP; pools made by hand keep it withdrawable)
       //     - bonding curves (pump.fun, Meteora DBC, Raydium LaunchLab): nobody can withdraw -> locked by design
       //     - anything else (Meteora DLMM / DAMM, Raydium AMM v4 / CPMM, Orca, ...): unverified -> no buy
-      // Log RugCheck insider/risk/creator/mutable fields for every fresh candidate. Vetoes stay off until enforceAfter
-      // (deploy + 24 h, 1 Dec 2026 21:30 UK) unless enforce is set true. Serial-creator and fake-volume are log-only.
+      // Log RugCheck insider/risk/creator/mutable/serial fields for every fresh candidate.
+      // Enforce on (1 Dec 2026, turned on early): 0-for-6 fresh after costs, and PEGE (the only
+      // fresh candidate that reached RugCheck on 1 Dec) had a serial creator (13 launches in 7 d)
+      // and was also over the cost cap. Fake-volume stays log-only (unique-buyer data is often missing).
+      // Size stays 0.025 SOL until these checks have live evidence they are sound.
       rugcheckVetoes: {
-        enforce: false,
-        enforceAfter: '2026-12-01T21:30:00Z', // 21:30 UK (Europe/London, GMT) on 1 Dec 2026
+        enforce: true,
+        enforceAfter: '2026-12-01T21:30:00Z', // kept for the record; enforce=true means the vetoes are already on
         maxCreatorHoldPct: 5,
         auditKeep: 200,
         fakeVolumeTxnsPerBuyer: 20, // log-only hint if unique-buyer data exists
@@ -399,6 +406,9 @@ const CONFIG = {
       partialAtPct: 15,           // sell half at +15% after costs
       partialFraction: 0.5,
       trailPoints: 10,            // the other half: exit when its own % drops 10 points below its peak
+      // 5 of 6 fresh trades peaked +7% to +25% after costs, then collapsed (stops at -12% or quotes gone).
+      // Once +5% was reached, sell at <= +1% rather than waiting for the +15% partial or the -10% stop.
+      lockArmPct: 5, lockFloorPct: 1,
       stopLossPct: -10, maxHoldMin: 45
     }
   },

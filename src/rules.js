@@ -303,9 +303,9 @@ function extractFreshAudit(report, market, extra = {}) {
   if (risks.some((r) => String(r.level).toLowerCase() === 'danger')) wouldVeto.push("risk level 'danger'");
   if (mutable === true) wouldVeto.push('mutable metadata');
   if (hold != null && hold > 5) wouldVeto.push(`creator holds ${r2(hold)}% (> 5%)`);
+  if (serial.recent7d != null && serial.recent7d >= 5) wouldVeto.push(`serial creator ${serial.recent7d} launches in 7d (>= 5)`);
+  else if (serial.launches != null && serial.recent7d == null && serial.launches >= 5) wouldVeto.push(`serial creator ${serial.launches} known launches, dates unknown (>= 5)`);
   const wouldNote = [];
-  if (serial.recent7d != null && serial.recent7d >= 5) wouldNote.push(`serial creator ${serial.recent7d} launches in 7d (log-only)`);
-  else if (serial.launches != null && serial.launches >= 5 && serial.recent7d == null) wouldNote.push(`serial creator ${serial.launches} known launches, dates unknown (log-only)`);
   if (fakeVolume.txnsPerBuyer != null && fakeVolume.txnsPerBuyer >= 20) wouldNote.push(`fake-volume hint ${fakeVolume.txnsPerBuyer} tx/buyer (log-only)`);
   return Object.assign({
     graphInsidersDetected: d.graphInsidersDetected != null ? Number(d.graphInsidersDetected) : null,
@@ -340,6 +340,11 @@ function checkFreshRugVetoes(audit, cfg) {
   if ((audit.risks || []).some((r) => String(r.level).toLowerCase() === 'danger')) reasons.push("risk level 'danger'");
   if (audit.mutableMetadata === true) reasons.push('mutable metadata');
   if (audit.creatorHoldPct != null && audit.creatorHoldPct > maxHold) reasons.push(`creator holds ${audit.creatorHoldPct}% (> ${maxHold}%)`);
+  const minL = (cfg && cfg.serialCreatorMinLaunches) != null ? cfg.serialCreatorMinLaunches : 5;
+  const days = (cfg && cfg.serialCreatorDays) != null ? cfg.serialCreatorDays : 7;
+  const ser = audit.serialCreator || {};
+  if (ser.recent7d != null && ser.recent7d >= minL) reasons.push(`serial creator ${ser.recent7d} launches in ${days}d (>= ${minL})`);
+  else if (ser.launches != null && ser.recent7d == null && ser.launches >= minL) reasons.push(`serial creator ${ser.launches} known launches, dates unknown (>= ${minL})`);
   return { pass: reasons.length === 0, reasons, reason: reasons.join('; ') };
 }
 
