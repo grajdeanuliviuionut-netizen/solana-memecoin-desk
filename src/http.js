@@ -55,7 +55,9 @@ async function fetchJson(url, opts = {}) {
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (Date.now() < s.backoffUntil && opts.waitOnBackoff) {
-      await sleep(s.backoffUntil - Date.now()); // wait out the 60 s back-off, then try
+      // +2 ms so setTimeout slop cannot leave us still inside the window (the next
+      // check would otherwise fail-fast as "backing off")
+      await sleep(Math.max(0, s.backoffUntil - Date.now()) + 2);
     }
     if (Date.now() < s.backoffUntil) {
       return { ok: false, status: 429, data: null, error: `backing off after HTTP 429 until ${new Date(s.backoffUntil).toISOString()}` };

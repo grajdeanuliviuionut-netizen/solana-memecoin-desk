@@ -766,3 +766,20 @@ test('discovery uses DexScreener lists and waits out a GeckoTerminal trending ba
     http._resetForTests();
   }
 });
+
+test('liquid coins stay on the watch list while they are still priced (not dropped after 6 h off the discovery lists)', () => {
+  const { refreshWatchlistSeen } = require('../src/team');
+  const now = Date.now();
+  const sevenH = 7 * 60 * 60 * 1000;
+  const keep = CONFIG.discovery.keepMinLiquidityUsd;
+  assert.equal(keep, 80000);
+  const watch = { A: { mint: 'A', lastSeen: now - sevenH } };
+  assert.equal(refreshWatchlistSeen(watch, 'A', { liquidityUsd: 120000 }, now, keep), true);
+  assert.equal(watch.A.lastSeen, now);
+  const thin = { B: { mint: 'B', lastSeen: now - sevenH } };
+  assert.equal(refreshWatchlistSeen(thin, 'B', { liquidityUsd: 20000 }, now, keep), false);
+  assert.equal(thin.B.lastSeen, now - sevenH);
+  const gone = { C: { mint: 'C', lastSeen: now - sevenH } };
+  assert.equal(refreshWatchlistSeen(gone, 'C', { liquidityUsd: null }, now, keep), false);
+});
+

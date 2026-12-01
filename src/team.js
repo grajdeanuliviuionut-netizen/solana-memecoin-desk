@@ -529,6 +529,7 @@ class Desk {
           };
           s.market[mint] = snap;
           if (s.watchlist[mint] && snap.symbol) s.watchlist[mint].symbol = snap.symbol;
+          refreshWatchlistSeen(s.watchlist, mint, snap, now, CONFIG.discovery.keepMinLiquidityUsd);
           const fw = s.freshWatch[mint];
           if (fw && fw.pinned && snap.pairAddress === fw.pool && Number.isFinite(snap.pairCreatedAt)) { fw.poolCreatedAt = snap.pairCreatedAt; fw.ageFromCanonical = true; }
           const buyers = (fw && fw.buyers1h != null) ? fw.buyers1h : (s.watchlist[mint] && s.watchlist[mint].buyers1h);
@@ -841,7 +842,7 @@ class Desk {
             this.recordLpOutcome(lp.kind, sym, m.pairAddress, lp.reason);
           }
         }
-        // FRESH: log RugCheck insider/risk/creator/mutable fields; vetoes stay off until enforceAfter unless enforce=true
+        // FRESH: log RugCheck insider/risk/creator/mutable/serial fields; vetoes (including serial creator) are on when enforce=true or now >= enforceAfter
         if (strat === 'fresh') {
           const audit = R.extractFreshAudit(report, m, { mint: c.mint, symbol: sym, at: new Date().toISOString(), source: (report && report.source) || (report ? 'rugcheck' : 'none'), pool: (m && m.pairAddress) || null });
           this.recordFreshAudit(audit);
@@ -1437,4 +1438,12 @@ class Desk {
   }
 }
 
-module.exports = { Desk, ROSTER, REQUIRED_FOR_BUY };
+// Keep a coin on the watch list past dropAfterMs while it is still priced at/above keepMinLiquidityUsd.
+function refreshWatchlistSeen(watchlist, mint, snap, now, minLiq) {
+  if (!watchlist || !watchlist[mint] || !snap) return false;
+  if (!Number.isFinite(minLiq) || !Number.isFinite(snap.liquidityUsd) || snap.liquidityUsd < minLiq) return false;
+  watchlist[mint].lastSeen = now;
+  return true;
+}
+
+module.exports = { Desk, ROSTER, REQUIRED_FOR_BUY, refreshWatchlistSeen };
