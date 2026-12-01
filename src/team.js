@@ -1404,6 +1404,9 @@ class Desk {
       risk: { day: s.risk.day, dayPnlSol: R.r4(s.risk.dayPnlSol), consecutiveLosses: s.risk.consecutiveLosses, cooldownUntil: s.risk.cooldownUntil ? new Date(s.risk.cooldownUntil).toISOString() : null },
       watchlistSize: Object.keys(s.watchlist).length,
       lastScan: { discovery: s.lastDiscoveryAt, market: s.lastMarketAt, mark: s.lastMarkAt },
+      // 2026-12-01: 'lastScan' is overwritten further down by the strategy scan, so the page showed
+      // 'last scan never'. The scan times are also sent under their own name.
+      scanTimes: { discovery: s.lastDiscoveryAt, market: s.lastMarketAt, mark: s.lastMarkAt },
       openTrades: s.openTrades.map((t) => ({
         id: t.id, coin: t.symbol, mint: t.mint, openedAt: new Date(t.openedAt).toISOString(), minutesHeld: R.r2((now - t.openedAt) / MIN),
         sizeSol: t.sizeSol, liveSellQuoteSol: R.r4(t.lastQuoteSol), lastQuoteAt: new Date(t.lastQuoteAt).toISOString(),

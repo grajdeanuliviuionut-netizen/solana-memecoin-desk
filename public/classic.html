@@ -125,8 +125,8 @@ async function tick() {
     ['Open trades', d.openTrades.length + ' / ' + d.config.risk.maxOpenTrades, ''],
     ['Watch list', d.watchlistSize + ' coins', ''],
     ['Buying', d.buying.allowed ? 'allowed' : 'paused', d.buying.allowed ? 'pos' : 'neg'],
-    ['Last market scan', ago(d.lastScan.market), ''],
-    ['Last discovery', ago(d.lastScan.discovery), '']
+    ['Last market scan', ago((d.scanTimes || d.lastScan || {}).market), ''],
+    ['Last discovery', ago((d.scanTimes || d.lastScan || {}).discovery), '']
   ];
   $('kpis').innerHTML = k.map(([l, v, c]) => `<div class="kpi"><div class="v ${c}">${esc(v)}</div><div class="l">${esc(l)}</div></div>`).join('')
     + (d.buying.allowed ? '' : `<div class="kpi"><div class="l">Why paused</div><div>${esc(d.buying.reason)}</div></div>`);

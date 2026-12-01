@@ -241,7 +241,7 @@ function fit(cv) {
   if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
   const ctx = cv.getContext('2d'); ctx.setTransform(d, 0, 0, d, 0, 0); return { ctx, w: r.width, h: r.height };
 }
-setInterval(() => { $('clock').textContent = new Date().toISOString().slice(11, 19) + ' UTC'; if (S) $('scanAgo').textContent = 'last scan ' + ago(S.lastScan.market); }, 1000);
+setInterval(() => { $('clock').textContent = new Date().toISOString().slice(11, 19) + ' UTC'; if (S) $('scanAgo').textContent = 'last scan ' + ago((S.scanTimes || S.lastScan || {}).market); }, 1000);
 
 /* tabs */
 try { const t = localStorage.getItem('lucyTab'); if (t) TAB = t; const fl = localStorage.getItem('lucyFilt'); if (fl) FILT = fl; } catch (e) { /* storage blocked */ }
