@@ -57,6 +57,7 @@ function checkTrend(m, history, cfg, now) {
     vs3hPct: isNum(p3h) && isNum(m.priceNative) ? r2((m.priceNative / p3h - 1) * 100) : null };
   if (!isNum(m.h24) || !isNum(m.h6)) return { pass: false, reason: 'h24/h6 change missing', numbers };
   if (m.h24 < cfg.minH24Pct) return { pass: false, reason: `h24 ${m.h24}% < +${cfg.minH24Pct}%`, numbers };
+  if (isNum(cfg.maxH24Pct) && m.h24 >= cfg.maxH24Pct) return { pass: false, reason: `h24 +${m.h24}% >= +${cfg.maxH24Pct}% (already pumped)`, numbers };
   if (m.h6 < cfg.minH6Pct) return { pass: false, reason: `h6 ${m.h6}% < ${cfg.minH6Pct}%`, numbers };
   if (cfg.requireAbovePrice3hAgo) {
     if (!isNum(p3h)) return { pass: false, reason: 'no price sample from 3 h ago yet', numbers };

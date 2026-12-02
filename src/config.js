@@ -125,6 +125,7 @@ const CONFIG = {
     minVolume24hUsd: 150000,
     // Trend (h24 / h6 only — do not require a 2h/3h lookback price)
     minH24Pct: 5,
+    maxH24Pct: 40,                // owner 2026-12-02: SYSTEM suggestion adopted – coins up >= 40% in 24 h averaged -34.55% (8 trades) vs -1.48% (10)
     minH6Pct: 0,
     requireAbovePrice3hAgo: false,
     trendLookbackMin: 120,
@@ -197,11 +198,11 @@ const CONFIG = {
 
   risk: {
     maxOpenTrades: 3,
-    maxSolInTrades: 0.3,
-    dailyLossLimitSol: -0.2,    // stop buying for the rest of the UTC day at this closed P&L
+    maxSolInTrades: 0.75,       // owner 2026-12-02: 0.3 -> 0.75 (3 trades of 0.25 SOL)
+    dailyLossLimitSol: -0.5,    // owner 2026-12-02: scaled with the bigger size (was -0.2)    // stop buying for the rest of the UTC day at this closed P&L
     maxConsecutiveLosses: 3,
     lossStreakPauseHours: 3,
-    reviewBalanceSol: 1.5       // below this paper balance: stop buying, REVIEW NEEDED
+    reviewBalanceSol: 1.0       // below this paper balance: stop buying, REVIEW NEEDED
   },
 
   ai: {
@@ -232,12 +233,13 @@ const CONFIG = {
     // The TUNER never touches cost cap, risk, safety, trade size or paper mode.
     knobs: [
       // cycle 2: floors raised to the base rules (7-day backtest: loosened rules -0.68%/trade, base rules +0.32%)
-      { path: 'minLiquidityUsd',    step: 10000, min: 80000,  max: 150000, loosen: 'down', integer: true },
-      { path: 'minVolume24hUsd',    step: 25000, min: 150000, max: 500000, loosen: 'down', integer: true },
-      { path: 'pullbackMinPct',     step: 0.5,   min: 4,      max: 8,      loosen: 'down' },
-      { path: 'minM5Pct',           step: 0.05,  min: 0.3,    max: 0.5,    loosen: 'down' },
-      { path: 'minBuySellRatio5m',  step: 0.05,  min: 1.15,   max: 1.3,    loosen: 'down' },
-      { path: 'minVolume5mUsd',     step: 100,   min: 400,    max: 2000,   loosen: 'down', integer: true }
+      // owner 2026-12-02 ('more aggressive'): pullback knobs pinned at the base rules (max = min), so the TUNER can no longer tighten them
+      { path: 'minLiquidityUsd',    step: 10000, min: 80000,  max: 80000,  loosen: 'down', integer: true },
+      { path: 'minVolume24hUsd',    step: 25000, min: 150000, max: 150000, loosen: 'down', integer: true },
+      { path: 'pullbackMinPct',     step: 0.5,   min: 4,      max: 4,      loosen: 'down' },
+      { path: 'minM5Pct',           step: 0.05,  min: 0.3,    max: 0.3,    loosen: 'down' },
+      { path: 'minBuySellRatio5m',  step: 0.05,  min: 1.15,   max: 1.15,   loosen: 'down' },
+      { path: 'minVolume5mUsd',     step: 100,   min: 400,    max: 400,    loosen: 'down', integer: true }
     ],
     // Each test strategy has its OWN knobs, steps, floors and ceilings (paths are inside CONFIG.strategies.<name>).
     // The pullback strategy uses `knobs` above (paths inside CONFIG.entry). Never: risk, safety, cost caps, size, mode.
@@ -296,10 +298,10 @@ const CONFIG = {
 
   strategies: {
     pullback: {                   // rules live in CONFIG.entry; exits in CONFIG.exits
-      enabled: true, sizeSol: 0.1, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3
+      enabled: true, sizeSol: 0.25, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3 // owner 2026-12-02: 0.1 -> 0.25 SOL
     },
     flush: {
-      enabled: true, sizeSol: 0.1, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
+      enabled: true, sizeSol: 0.25, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // owner 2026-12-02: 0.1 -> 0.25 SOL
       minAgeDays: 2,
       minLiquidityUsd: 100000,
       minDropPct: 12,             // high -> later low inside the last 60 min (own 1-min samples), or DexScreener h1 <= -12%
@@ -339,7 +341,7 @@ const CONFIG = {
       takeProfitPct: 3, stopLossPct: -2.5, maxHoldMin: 180   // + exit when price reaches the range middle
     },
     fresh: {
-      enabled: true, sizeSol: 0.025, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees); 0.0002 SOL is 0.8% of 0.025 alone
+      enabled: true, sizeSol: 0.05, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees); 0.0002 SOL is 0.8% of 0.025 alone
       minPoolAgeMin: 5, maxPoolAgeMin: 30,
       minLiquidityUsd: 30000,
       minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
