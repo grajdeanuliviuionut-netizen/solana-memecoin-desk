@@ -411,7 +411,10 @@ const CONFIG = {
       // 5 of 6 fresh trades peaked +7% to +25% after costs, then collapsed (stops at -12% or quotes gone).
       // Once +5% was reached, sell at <= +1% rather than waiting for the +15% partial or the -10% stop.
       lockArmPct: 5, lockFloorPct: 1,
-      stopLossPct: -10, maxHoldMin: 45
+      stopLossPct: -10, maxHoldMin: 45,
+      // 2 Dec 2026: cancel a fresh buy if the 2nd quote (5 s later) gives > 5% MORE tokens (price falling fast).
+      // HEYCLAUDIA +30.5% -> -10.02% and INF +5.2% -> -12.72%; the fresh winner Warren was -0.03%.
+      maxReQuoteTokenGainPct: 5
     }
   },
 

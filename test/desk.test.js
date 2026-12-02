@@ -9,6 +9,16 @@ process.env.STATE_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'smd-te
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CONFIG } = require('../src/config');
+
+// Owner 2 Dec 2026 raised live sizes/limits (fb41ab0). The offline fixtures below were written for the
+// earlier numbers (stubbed quotes for a 0.1 SOL buy), so pin those here; the live values are checked
+// separately in 'live config (2 Dec 2026)'.
+const LIVE_CFG = {
+  pullback: CONFIG.strategies.pullback.sizeSol, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
+  maxSolInTrades: CONFIG.risk.maxSolInTrades, dailyLossLimitSol: CONFIG.risk.dailyLossLimitSol, reviewBalanceSol: CONFIG.risk.reviewBalanceSol
+};
+CONFIG.strategies.pullback.sizeSol = 0.1; CONFIG.strategies.flush.sizeSol = 0.1; CONFIG.strategies.fresh.sizeSol = 0.025;
+CONFIG.risk.maxSolInTrades = 0.3; CONFIG.risk.dailyLossLimitSol = -0.2; CONFIG.risk.reviewBalanceSol = 1.5;
 const R = require('../src/rules');
 const { computeStats, tradesToCsv, performanceReview } = require('../src/stats');
 const http = require('../src/http');
@@ -301,6 +311,24 @@ test('re-quote: second quote (within 1%) is used for entry and the difference is
   assert.equal(state.openTrades[0].tokensRaw, '995000');
   assert.equal(state.openTrades[0].entry.reQuoteDiffPct, -0.5);
   assert.ok(state.chat.some((m) => m.from === 'EXECUTOR' && /second buy quote .* gives 995000 tokens vs 1000000 on the first \(-0.5%\)/.test(m.text)));
+});
+
+test('re-quote: a strategy max token gain cancels a buy whose price fell fast; entry mark never arms a lock', async () => {
+  const pb = CONFIG.strategies.pullback;
+  const keep = pb.maxReQuoteTokenGainPct;
+  try {
+    const a = await runBuyWithQuotes(1060000); // +6%, no cap set: bought (old behaviour)
+    assert.equal(a.state.openTrades.length, 1);
+    assert.ok(a.state.openTrades[0].peakPnlPct <= 0);
+    pb.maxReQuoteTokenGainPct = 5;
+    const b = await runBuyWithQuotes(1060000); // +6% > 5%: cancelled
+    assert.equal(b.state.openTrades.length, 0);
+    assert.equal(b.state.decisions[b.state.decisions.length - 1].decision, 'cancelled');
+    assert.ok(b.state.chat.some((m) => m.from === 'EXECUTOR' && /BUY CANCELLED for RQ: second quote gives 6% more tokens/.test(m.text)));
+    const c = await runBuyWithQuotes(1040000); // +4%: bought
+    assert.equal(c.state.openTrades.length, 1);
+    assert.equal(CONFIG.strategies.fresh.maxReQuoteTokenGainPct, 5);
+  } finally { if (keep === undefined) delete pb.maxReQuoteTokenGainPct; else pb.maxReQuoteTokenGainPct = keep; }
 });
 
 test('re-quote: more than 1% fewer tokens cancels the buy and logs why', async () => {
@@ -631,8 +659,9 @@ test('TUNER steps honour floors and ceilings and never touch the cost cap, risk 
     const step = tuner.takeStep(CONFIG.entry, knobs, 'tighten');
     tuner.applyOverrides(CONFIG.entry, step.overrides, knobs);
   }
-  assert.equal(CONFIG.entry.minLiquidityUsd, 150000);
-  assert.equal(CONFIG.entry.pullbackMinPct, 8);
+  // owner 2 Dec 2026 (fb41ab0): pullback knobs pinned at the base rules (max = min), so tightening cannot move them
+  assert.equal(CONFIG.entry.minLiquidityUsd, 80000);
+  assert.equal(CONFIG.entry.pullbackMinPct, 4);
   assert.ok(!knobs.some((k) => k.path.startsWith('momentum.'))); // momentum retired: no knobs
   assert.equal(CONFIG.cost.maxRoundTripPct, 0.8);
   restoreEntry(start);
@@ -783,3 +812,8 @@ test('liquid coins stay on the watch list while they are still priced (not dropp
   assert.equal(refreshWatchlistSeen(gone, 'C', { liquidityUsd: null }, now, keep), false);
 });
 
+
+test('live config (2 Dec 2026): bigger paper sizes and limits set by the owner', () => {
+  assert.deepEqual(LIVE_CFG, { pullback: 0.25, flush: 0.25, fresh: 0.05, maxSolInTrades: 0.75, dailyLossLimitSol: -0.5, reviewBalanceSol: 1.0 });
+  assert.equal(CONFIG.risk.maxOpenTrades, 3);
+});

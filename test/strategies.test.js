@@ -10,6 +10,16 @@ process.env.STATE_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'smd-st
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CONFIG } = require('../src/config');
+
+// Owner 2 Dec 2026 raised live sizes/limits (fb41ab0). The offline fixtures below were written for the
+// earlier numbers (stubbed quotes for a 0.1 SOL buy), so pin those here; the live values are checked
+// separately in 'live config (2 Dec 2026)'.
+const LIVE_CFG = {
+  pullback: CONFIG.strategies.pullback.sizeSol, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
+  maxSolInTrades: CONFIG.risk.maxSolInTrades, dailyLossLimitSol: CONFIG.risk.dailyLossLimitSol, reviewBalanceSol: CONFIG.risk.reviewBalanceSol
+};
+CONFIG.strategies.pullback.sizeSol = 0.1; CONFIG.strategies.flush.sizeSol = 0.1; CONFIG.strategies.fresh.sizeSol = 0.025;
+CONFIG.risk.maxSolInTrades = 0.3; CONFIG.risk.dailyLossLimitSol = -0.2; CONFIG.risk.reviewBalanceSol = 1.5;
 const S = require('../src/strategies');
 const http = require('../src/http');
 const store = require('../src/store');
