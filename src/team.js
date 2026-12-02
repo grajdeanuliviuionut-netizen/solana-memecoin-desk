@@ -1,4 +1,461 @@
-[... earlier output omitted: 458 lines, 29265 characters dropped from the start ...]
+'use strict';
+/**
+ * The agent team. Ten agents, each with one job, talking through the team chat.
+ * PAPER ONLY: no keys, no wallet, no signing, no swap execution. Jupiter is used
+ * only for QUOTES (GET /swap/v1/quote), which is how real costs are measured.
+ */
+const { CONFIG, SOL_MINT } = require('./config');
+const { fetchJson, sourceStatus, rateLine, isBackingOff } = require('./http');
+const store = require('./store');
+const R = require('./rules');
+const { computeStats, statsByStrategy, strategyResults, performanceReview } = require('./stats');
+const S = require('./strategies');
+const { chiefSecondOpinion } = require('./ai');
+const { fetchSafetyFromRpc, rugcheckErrorText, rpcCall } = require('./safety-rpc');
+const tuner = require('./tuner');
+
+const MIN = 60 * 1000;
+
+const ROSTER = {
+  CHIEF:       { title: 'Chief', job: 'Receives every report, has the final say on each buy (only if every required agent approved). Optional AI second opinion that can only block.' },
+  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min discovers Solana coins from DexScreener (token profiles, boosts and search) plus one GeckoTerminal 24h trending page, keeps a watch list of up to 300 base-token mints, drops coins unseen for 6 h. Every 4 min reads one GeckoTerminal 5-min trending page for the FRESH watch list. Per-coin prices come from DexScreener; GeckoTerminal is kept for trending and hourly 24h-range candles.' },
+  MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
+  TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
+  BOUNCE:      { title: 'Setup Detector', job: 'Runs the four test strategies on every coin: pullback (4-16% pullback with a bounce), flush rebound, big-coin range and fresh pools. Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
+  RISK:        { title: 'Risk Manager', job: 'Coin hygiene (6 h re-trade, 3 d after stop loss) and SHARED account limits (max 3 open, 0.3 SOL in trades, -0.2 SOL daily stop, REVIEW NEEDED below 1.5 SOL) plus each strategy\'s own 3-loss / 3-h pause.' },
+  SAFETY:      { title: 'Safety Officer', job: 'RugCheck first (mint & freeze revoked, not rugged, top-10 holders without pools <= 35%). If RugCheck fails, the same facts are read from Solana public RPC, skipping off-curve (PDA) owners. If both fail, veto.' },
+  COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for the strategy\'s size (0.1 SOL, fresh 0.05) then sell quote for those tokens; vetoes if the round trip costs more than the strategy\'s cap (0.8%, range 0.5%).' },
+  EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks every open trade every 15 s with a fresh Jupiter sell quote, applies after-cost exits, books paper sells.' },
+  PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG itself.' },
+  TUNER:       { title: 'Tuner', job: 'Once an hour, per strategy: loosens that strategy\'s entry knobs one step if it has had no paper buy in 3 hours, or tightens one step if its last 10 closed trades average below 0% after costs. Each strategy has its own steps, floors and ceilings. Never touches risk, safety, cost caps, trade size or paper mode.' }
+};
+const REQUIRED_FOR_BUY = ['TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST'];
+
+class Desk {
+  constructor(state) {
+    this.state = state;
+    this.startedAt = Date.now();
+    this.running = { discovery: false, market: false, mark: false, buy: false, tuner: false };
+    if (!state.tuner) state.tuner = { overrides: {}, lastRunAt: null, lastAction: null, history: [] };
+    if (!state.tuner.overrides) state.tuner.overrides = {};
+    if (!Array.isArray(state.tuner.history)) state.tuner.history = [];
+    if (!state.tuner.byStrategy) state.tuner.byStrategy = {};
+    for (const k of ['strategyRisk', 'signals', 'freshWatch', 'ranges', 'rangeOwn']) if (!state[k] || typeof state[k] !== 'object') state[k] = {};
+    if (!Array.isArray(state.signalsHourly)) state.signalsHourly = [];
+    if (!Array.isArray(state.freshAudit)) state.freshAudit = [];
+    this.applyTunerResets(Date.now());
+    // saved TUNER overrides are re-applied inside the CURRENT floors / ceilings, and the saved values are clamped too
+    const clampSaved = (target, ov, knobs) => {
+      tuner.applyOverrides(target, ov, knobs);
+      for (const kb of knobs) if (Object.prototype.hasOwnProperty.call(ov, kb.path)) ov[kb.path] = tuner.getPath(target, kb.path);
+    };
+    clampSaved(CONFIG.entry, state.tuner.overrides, CONFIG.tuner.knobs);
+    for (const [k, knobs] of Object.entries(CONFIG.tuner.strategyKnobs || {})) {
+      const ov = state.tuner.byStrategy[k] && state.tuner.byStrategy[k].overrides;
+      if (ov && CONFIG.strategies[k]) clampSaved(CONFIG.strategies[k], ov, knobs);
+    }
+    this.pendingTestStart = !state.test || state.test.id !== CONFIG.test.id;
+    for (const [name, info] of Object.entries(ROSTER)) {
+      const prev = state.agents[name] || {};
+      state.agents[name] = {
+        name, title: info.title, job: info.job,
+        status: 'idle',
+        lastRunAt: prev.lastRunAt || null,
+        lastMessage: prev.lastMessage || null,
+        runs: prev.runs || 0, approvals: prev.approvals || 0, vetoes: prev.vetoes || 0, errors: prev.errors || 0,
+        lastError: prev.lastError || null
+      };
+    }
+    if (this.pendingTestStart) this.startTest(Date.now());
+    this.applyManualUnlocks(Date.now());
+  }
+
+  // One-shot TUNER reset of ONE strategy (CONFIG.tunerResets): its knobs go back to their floors (the written rules)
+  // and its saved overrides are cleared. Recorded in state.tunerResets and never re-applied.
+  applyTunerResets(now, list = CONFIG.tunerResets || []) {
+    const s = this.state;
+    s.tunerResets = s.tunerResets || [];
+    for (const u of list) {
+      const knobs = u && (CONFIG.tuner.strategyKnobs || {})[u.strategy];
+      const target = u && CONFIG.strategies[u.strategy];
+      if (!u || !u.id || !knobs || !target) continue;
+      if (s.tunerResets.some((x) => x.id === u.id)) continue;
+      const rec = s.tuner.byStrategy[u.strategy] || (s.tuner.byStrategy[u.strategy] = { overrides: {}, lastRunAt: null, lastAction: null });
+      const before = Object.assign({}, rec.overrides || {});
+      rec.overrides = {};
+      const after = {};
+      for (const kb of knobs) { const v = kb.loosen === 'up' ? kb.max : kb.min; tuner.setPath(target, kb.path, v); after[kb.path] = v; }
+      s.tunerResets.push({ id: u.id, strategy: u.strategy, at: new Date(now).toISOString(), before, after, note: u.note || '' });
+      this.say('CHIEF', `TUNER reset: ${u.strategy} entry knobs back to the written rules (${Object.entries(after).map(([k, v]) => k + ' ' + v).join(', ')}). Reason: ${u.note || 'manual reset'}. Risk, safety and cost caps unchanged. PAPER only.`,
+        { reset: u.id, strategy: u.strategy, before, after }, 'info');
+    }
+  }
+
+  // One-shot, auditable manual unlock of a strategy's loss-streak pause (CONFIG.manualUnlocks).
+  applyManualUnlocks(now, list = CONFIG.manualUnlocks || []) {
+    const s = this.state;
+    s.manualUnlocks = s.manualUnlocks || [];
+    for (const u of list) {
+      if (!u || !u.id || !CONFIG.strategies[u.strategy]) continue;
+      if (s.manualUnlocks.some((x) => x.id === u.id)) continue;
+      if (u.validUntil && now > Date.parse(u.validUntil)) continue;
+      const sr = this.stratRisk(u.strategy, now);
+      const before = { consecutiveLosses: sr.consecutiveLosses, cooldownUntil: sr.cooldownUntil ? new Date(sr.cooldownUntil).toISOString() : null };
+      sr.cooldownUntil = 0; sr.consecutiveLosses = 0;
+      s.manualUnlocks.push({ id: u.id, strategy: u.strategy, at: new Date(now).toISOString(), before, note: u.note || '' });
+      this.say('CHIEF', `Manual unlock by the user: ${u.strategy} loss-streak pause lifted (was paused until ${before.cooldownUntil || 'not paused'}, loss streak ${before.consecutiveLosses} reset to 0). Shared limits, other strategies and all safety checks unchanged. PAPER only.`,
+        { unlock: u.id, strategy: u.strategy, before }, 'info');
+    }
+  }
+
+  // ---------- 7-day strategy test ----------
+  // Every trade that exists before the test starts is tagged legacy and left out of the comparison.
+  startTest(now) {
+    const s = this.state;
+    let legacy = 0;
+    for (const t of s.closedTrades.concat(s.openTrades)) if (!t.legacy) { t.legacy = true; t.legacyNote = 'before the 4-strategy test'; legacy++; }
+    s.test = { id: CONFIG.test.id, startedAt: now, days: CONFIG.test.days, strategies: CONFIG.test.strategies.slice() };
+    s.strategyRisk = {}; s.signals = {}; s.signalsHourly = [];
+    s.risk.consecutiveLosses = 0; s.risk.cooldownUntil = 0; // the loss-streak pause is now per strategy
+    this.pendingTestStart = false;
+    this.say('CHIEF', `7-day strategy test started: ${CONFIG.test.strategies.join(', ')} side by side on ONE ${CONFIG.paper.startBalanceSol} SOL paper wallet (balance now ${R.r4(s.balanceSol)} SOL). Shared limits: max ${CONFIG.risk.maxOpenTrades} open, ${CONFIG.risk.dailyLossLimitSol} SOL daily stop, REVIEW NEEDED below ${CONFIG.risk.reviewBalanceSol} SOL. Each strategy has its own size, cost cap, exits, 3-loss / 3-h pause and TUNER limits. Momentum continuation retired. ${legacy} earlier trade(s) tagged legacy and left out of the comparison.`,
+      { test: s.test, legacyTrades: legacy }, 'info');
+  }
+
+  stratRisk(k, now = Date.now()) {
+    const s = this.state;
+    const day = store.utcDay(now);
+    const sr = s.strategyRisk[k] || (s.strategyRisk[k] = { consecutiveLosses: 0, cooldownUntil: 0, dayPnlSol: 0, day });
+    if (sr.day !== day) { sr.day = day; sr.dayPnlSol = 0; }
+    return sr;
+  }
+
+  stratCfg(k) { return CONFIG.strategies[k] || CONFIG.strategies.pullback; }
+
+  // ---------- plumbing ----------
+  save() { store.save(this.state); }
+
+  say(from, text, numbers = null, decision = null, to = null) {
+    const s = this.state;
+    s.seq = (s.seq || 0) + 1;
+    const msg = { id: s.seq, ts: new Date().toISOString(), from, to, text, numbers, decision };
+    s.chat.push(msg);
+    if (s.chat.length > CONFIG.team.chatKeep) s.chat.splice(0, s.chat.length - CONFIG.team.chatKeep);
+    const a = s.agents[from];
+    if (a) a.lastMessage = text;
+    console.log(`[${msg.ts}] ${from}${to ? ' -> ' + to : ''}: ${text}${decision ? ' [' + decision + ']' : ''}`);
+    return msg;
+  }
+
+  agent(name, patch) {
+    const a = this.state.agents[name];
+    Object.assign(a, patch);
+    return a;
+  }
+
+  agentError(name, err) {
+    const a = this.state.agents[name];
+    if (!a) return;
+    a.errors++; a.lastError = `${new Date().toISOString()} ${err}`; a.status = 'error';
+  }
+
+  rollDay(now = Date.now()) {
+    const s = this.state;
+    const today = store.utcDay(now);
+    if (s.risk.day === today) return false;
+    const prevDay = s.risk.day;
+    const dayTrades = s.closedTrades.filter((t) => store.utcDay(t.closedAt) === prevDay);
+    this.runPerformanceReview(dayTrades, `Day ${prevDay} (UTC)`);
+    s.risk.day = today;
+    s.risk.dayPnlSol = 0;
+    this.say('RISK', `New UTC day ${today}: daily P&L reset to 0.`, { day: today }, 'info');
+    this.save();
+    return true;
+  }
+
+  riskSnapshot() {
+    const s = this.state;
+    // shared desk limits; the loss-streak pause is per strategy (see stratRisk / checkStrategyCooldown)
+    return { balanceSol: s.balanceSol, openTrades: s.openTrades, dayPnlSol: s.risk.dayPnlSol, cooldownUntil: 0 };
+  }
+
+  // ---------- SCOUT ----------
+  async runDiscovery() {
+    if (this.running.discovery) return;
+    this.running.discovery = true;
+    const s = this.state; const cfg = CONFIG.discovery;
+    this.agent('SCOUT', { status: 'working', lastRunAt: new Date().toISOString() });
+    try {
+      const skipMints = new Set(cfg.skipMints);
+      const skipRe = new RegExp(cfg.skipSymbolPattern, 'i');
+      const now = Date.now();
+      let dsOk = 0; let dsFail = 0; let gtOk = 0; let gtFail = 0; let seen = 0; let added = 0; let skipped = 0;
+      const addMint = (mint, symbol, name, source, extra = {}) => {
+        if (!mint || skipMints.has(mint) || (symbol && skipRe.test(symbol))) { skipped++; return; }
+        seen++;
+        const w = s.watchlist[mint];
+        if (w) {
+          w.lastSeen = now;
+          if (source && !w.sources.includes(source)) w.sources.push(source);
+          if (symbol && !w.symbol) w.symbol = symbol;
+          if (extra.pairAddress && !w.pairAddress) w.pairAddress = extra.pairAddress;
+          if (extra.buyers1h != null && w.buyers1h == null) w.buyers1h = extra.buyers1h;
+        } else {
+          s.watchlist[mint] = Object.assign({ mint, symbol: symbol || mint.slice(0, 4), name: name || symbol || '', firstSeen: now, lastSeen: now, sources: [source] }, extra);
+          added++;
+        }
+      };
+      const ingestDsPair = (pair, source) => {
+        if (!pair || (pair.chainId && pair.chainId !== 'solana')) return;
+        if (!pair.baseToken || !pair.quoteToken) return;
+        if (pair.quoteToken.address !== SOL_MINT) return;
+        addMint(pair.baseToken.address, pair.baseToken.symbol, pair.baseToken.name, source, { pairAddress: pair.pairAddress, dexId: pair.dexId || null });
+      };
+      const ingestDsToken = (row, source) => {
+        if (!row) return;
+        const chain = row.chainId || row.chain;
+        if (chain && chain !== 'solana') return;
+        const mint = row.tokenAddress || row.address || (row.token && (row.token.address || row.token.tokenAddress));
+        if (!mint || !chain) return; // require an explicit solana chainId so we do not add off-chain tokens
+        addMint(mint, row.symbol || (row.token && row.token.symbol), row.name || (row.token && row.token.name) || '', source);
+      };
+      for (const item of cfg.dexscreenerLists || []) {
+        const res = await fetchJson(item.url);
+        if (!res.ok || res.data == null) { dsFail++; this.say('SCOUT', `DexScreener ${item.source} failed: ${res.error || 'bad payload'}`, { url: item.url.replace('https://api.dexscreener.com', '') }, 'error'); continue; }
+        dsOk++;
+        const rows = Array.isArray(res.data) ? res.data : (res.data.pairs || res.data.tokens || res.data.boosts || []);
+        for (const row of rows) {
+          if (row && row.baseToken && row.quoteToken) ingestDsPair(row, item.source);
+          else ingestDsToken(row, item.source);
+        }
+      }
+      const searchUrl = cfg.dexscreenerSearchUrl || 'https://api.dexscreener.com/latest/dex/search?q={q}';
+      for (const q of cfg.dexscreenerSearch || []) {
+        const url = searchUrl.replace('{q}', encodeURIComponent(q));
+        const res = await fetchJson(url);
+        if (!res.ok || res.data == null) { dsFail++; this.say('SCOUT', `DexScreener search failed: ${res.error || 'bad payload'}`, { q }, 'error'); continue; }
+        dsOk++;
+        const pairs = Array.isArray(res.data.pairs) ? res.data.pairs : (Array.isArray(res.data) ? res.data : []);
+        for (const pair of pairs) ingestDsPair(pair, 'ds-search');
+      }
+      if (cfg.trendingUrl) {
+        const res = await fetchJson(cfg.trendingUrl, { waitOnBackoff: true }); // wait out a 60 s GT 429 back-off
+        if (!res.ok || !res.data || !Array.isArray(res.data.data)) { gtFail++; this.say('SCOUT', `GeckoTerminal trending failed: ${res.error || 'bad payload'}`, { url: 'trending_pools 24h' }, 'error'); }
+        else {
+          gtOk++;
+          for (const pool of res.data.data) {
+            const baseId = pool.relationships && pool.relationships.base_token && pool.relationships.base_token.data && pool.relationships.base_token.data.id;
+            if (!baseId || !baseId.startsWith('solana_')) continue;
+            const mint = baseId.slice('solana_'.length);
+            const name = (pool.attributes && pool.attributes.name) || '';
+            const symbol = name.split(' / ')[0].trim();
+            const tx = pool.attributes && pool.attributes.transactions;
+            const h1 = tx && (tx.h1 || tx.h24);
+            addMint(mint, symbol, name, 'gt-trending', {
+              geckoPool: pool.attributes && pool.attributes.address,
+              buyers1h: h1 && h1.buyers != null ? Number(h1.buyers) : undefined
+            });
+          }
+        }
+      }
+      // big-coin seeds (kept even while RANGE is paused; no extra API call; always re-seen)
+      for (const [mint, symbol] of cfg.seedMints || []) {
+        const w = s.watchlist[mint];
+        if (w) { w.lastSeen = now; if (!w.sources.includes('seed')) w.sources.push('seed'); }
+        else { s.watchlist[mint] = { mint, symbol, name: symbol, firstSeen: now, lastSeen: now, sources: ['seed'] }; added++; }
+      }
+      // expire + cap
+      let dropped = 0;
+      for (const [mint, w] of Object.entries(s.watchlist)) {
+        if (now - w.lastSeen > cfg.dropAfterMs && !s.openTrades.some((t) => t.mint === mint)) {
+          delete s.watchlist[mint]; delete s.market[mint]; delete s.history[mint]; dropped++;
+        }
+      }
+      const all = Object.values(s.watchlist).sort((a, b) => b.lastSeen - a.lastSeen || a.mint.localeCompare(b.mint));
+      if (all.length > cfg.maxWatchlist) {
+        for (const w of all.slice(cfg.maxWatchlist)) {
+          if (s.openTrades.some((t) => t.mint === w.mint)) continue;
+          delete s.watchlist[w.mint]; delete s.market[w.mint]; delete s.history[w.mint]; dropped++;
+        }
+      }
+      s.lastDiscoveryAt = new Date().toISOString();
+      const size = Object.keys(s.watchlist).length;
+      const allFailed = (dsOk + gtOk) === 0 && (dsFail + gtFail) > 0;
+      this.agent('SCOUT', { status: allFailed ? 'error' : 'idle', runs: s.agents.SCOUT.runs + 1 });
+      if (allFailed) this.agentError('SCOUT', 'all discovery calls failed');
+      this.say('SCOUT', `Discovery done: DexScreener ${dsOk} ok / ${dsFail} failed, GeckoTerminal trending ${gtOk} ok / ${gtFail} failed, ${seen} tokens seen, ${added} new coins, ${dropped} dropped, ${skipped} SOL/stable/LST skipped. Watch list: ${size}.`,
+        { dexscreener: { ok: dsOk, failed: dsFail }, geckoterminal: { ok: gtOk, failed: gtFail }, seen, added, dropped, watchlist: size }, 'report', 'CHIEF');
+      const gt = rateLine('api.geckoterminal.com');
+      const ds = rateLine('api.dexscreener.com');
+      console.log(`[gt] discovery ok=${gt.ok} fail=${gt.fail} gapMs=${gt.gapMs} backingOff=${gt.backingOff} backoffMsLeft=${gt.backoffMsLeft} lastError=${gt.lastError || 'none'}`);
+      console.log(`[ds] discovery ok=${ds.ok} fail=${ds.fail} gapMs=${ds.gapMs} backingOff=${ds.backingOff} backoffMsLeft=${ds.backoffMsLeft} lastError=${ds.lastError || 'none'} watchlist=${size}`);
+      this.save();
+    } catch (e) {
+      this.agentError('SCOUT', e.message);
+      this.say('SCOUT', `Discovery crashed safely: ${e.message}`, null, 'error');
+    } finally {
+      this.running.discovery = false;
+    }
+  }
+
+  // ---------- SCOUT: fresh pools (FRESH strategy) ----------
+  // One GeckoTerminal call per run (every 4 min), rotating 5-min trending pages.
+  async runFreshDiscovery(now = Date.now()) {
+    const fc = CONFIG.strategies.fresh;
+    if (!fc || !fc.enabled || this.running.fresh) return;
+    this.running.fresh = true;
+    const s = this.state;
+    try {
+      const url = fc.freshUrls[(this.freshTurn || 0) % fc.freshUrls.length];
+      this.freshTurn = (this.freshTurn || 0) + 1;
+      const res = await fetchJson(url, { waitOnBackoff: true }); // wait out a 60 s 429 back-off instead of skipping the scout
+      if (!res.ok || !res.data || !Array.isArray(res.data.data)) { this.agentError('SCOUT', `fresh pools: ${res.error || 'bad payload'}`); return; }
+      const skipMints = new Set(CONFIG.discovery.skipMints);
+      const skipRe = new RegExp(CONFIG.discovery.skipSymbolPattern, 'i');
+      let added = 0; let notPump = 0; let notGraduate = 0; let resolves = 0;
+      const cc = fc.canonicalPool;
+      for (const pool of res.data.data) {
+        if (cc && cc.enabled) {
+          const g = S.freshMintFromGtPool(pool, now, fc, SOL_MINT);
+          if (!g || skipMints.has(g.mint) || skipRe.test(g.symbol) || s.watchlist[g.mint] || s.freshWatch[g.mint]) continue;
+          if (!g.mint.endsWith(cc.mintSuffix)) { notPump++; continue; }      // Meteora / hand-made coins: not a pump.fun graduate
+          const neg = (s.freshResolve || (s.freshResolve = {}))[g.mint];
+          if (neg && now - neg.at < cc.failCacheMin * MIN) continue;
+          if (resolves >= cc.maxResolvesPerRun) break;
+          resolves++;
+          const r = await this.resolveCanonicalPool(g.mint, now);
+          if (!r.ok) { s.freshResolve[g.mint] = { at: now, reason: r.reason }; notGraduate++; continue; }
+          const tx = pool.attributes && pool.attributes.transactions;
+          const h1 = tx && (tx.h1 || tx.h24 || tx.m30);
+          s.freshWatch[g.mint] = { mint: g.mint, quote: SOL_MINT, pool: r.pool, pinned: true, symbol: g.symbol,
+            // pool age: GT's own date if GT listed the canonical pool, else provisional until DexScreener gives pairCreatedAt
+            poolCreatedAt: g.gtPoolCreatedAt, ageFromCanonical: g.gtPool === r.pool,
+            reserveUsd: g.gtPool === r.pool ? g.gtReserveUsd : null, listedVia: g.gtPool === r.pool ? 'canonical' : `${g.dex || 'other'} side pool`,
+            lpBurnedPct: r.burnedPct, firstSeen: now,
+            buyers1h: h1 && h1.buyers != null ? Number(h1.buyers) : undefined };
+          added++;
+          continue;
+        }
+        const f = S.freshFromGtPool(pool, now, fc);
+        if (!f || skipMints.has(f.mint) || skipRe.test(f.symbol) || f.quote !== SOL_MINT) continue;
+        if (s.watchlist[f.mint]) continue; // established coin, not a fresh pool
+        if (!s.freshWatch[f.mint]) { s.freshWatch[f.mint] = Object.assign(f, { firstSeen: now }); added++; }
+      }
+      if (s.freshResolve) for (const [k, v] of Object.entries(s.freshResolve)) if (now - v.at > cc.failCacheMin * MIN) delete s.freshResolve[k];
+      s.freshScout = { at: new Date(now).toISOString(), url: (/page=(\d+)/.exec(url) || [])[1] || url, pools: res.data.data.length, added, notPump, notGraduate, resolves };
+      this.expireFresh(now);
+      if (added) this.say('SCOUT', `Fresh pools: ${added} new pool(s) added from GeckoTerminal ${url.includes('new_pools') ? 'new pools' : '5-min trending (page ' + (/page=(\d+)/.exec(url) || [])[1] + ')'}. Fresh watch list: ${Object.keys(s.freshWatch).length}.`, { added, freshWatch: Object.keys(s.freshWatch).length }, 'report');
+    } catch (e) {
+      this.agentError('SCOUT', `fresh pools: ${e.message}`);
+    } finally {
+      this.running.fresh = false;
+    }
+  }
+
+  // Canonical PumpSwap pool of a pump.fun graduate, verified on-chain: owner PumpSwap, base = mint, quote = WSOL,
+  // lp_supply >= minPoolLpSupplyRaw and >= minLockedOrBurnedPct of the LP burned. Seeds the LP-check cache.
+  async resolveCanonicalPool(mint, now = Date.now()) {
+    const fc = CONFIG.strategies.fresh; const lc = fc.lpCheck; const cc = fc.canonicalPool;
+    const c = S.canonicalPumpSwapPool(mint, cc, lc, SOL_MINT);
+    if (!c) return { ok: false, reason: 'not a pump.fun mint' };
+    const acc = await rpcCall(fetchJson, 'getAccountInfo', [c.pool, { encoding: 'base64', commitment: 'confirmed' }]);
+    if (!acc.ok) return { ok: false, reason: `RPC: ${acc.error}` };
+    const v = acc.result && acc.result.value;
+    if (!v) return { ok: false, reason: 'no canonical PumpSwap pool (not graduated)' };
+    if (v.owner !== lc.pumpSwapProgram) return { ok: false, reason: 'canonical address not owned by PumpSwap' };
+    const pp = S.parsePumpSwapPool(v.data && v.data[0]);
+    if (!pp || pp.baseMint !== mint || pp.quoteMint !== SOL_MINT) return { ok: false, reason: 'canonical pool layout / mints do not match' };
+    if (BigInt(pp.lpSupply) < BigInt(lc.minPoolLpSupplyRaw)) return { ok: false, reason: 'canonical pool nearly empty' };
+    const sup = await rpcCall(fetchJson, 'getTokenSupply', [pp.lpMint, { commitment: 'confirmed' }]);
+    if (!sup.ok || !sup.result || !sup.result.value) return { ok: false, reason: `LP mint supply: ${sup.error || 'missing'}` };
+    const burned = S.burnedPct(pp.lpSupply, sup.result.value.amount);
+    if (!(burned >= lc.minLockedOrBurnedPct)) return { ok: false, reason: `canonical pool only ${R.r2(burned)}% LP burned` };
+    const s = this.state; s.lpCache = s.lpCache || {};
+    s.lpCache[c.pool] = { at: now, info: { lockedPct: burned, source: 'solana-rpc (LP burned)', poolType: 'PumpSwap canonical (pump.fun graduate)' } };
+    return { ok: true, pool: c.pool, burnedPct: R.r2(burned) };
+  }
+
+  pinnedPool(mint) {
+    const f = this.state.freshWatch[mint];
+    if (f && f.pinned) return f.pool;
+    const t = this.state.openTrades.find((x) => x.mint === mint && x.pinnedPool);
+    return t ? t.pinnedPool : null;
+  }
+
+  // Jupiter quote URL pinned to PumpSwap when the mint has a pinned canonical pool
+  pinQuoteUrl(url, pool) {
+    return pool ? `${url}&dexes=${encodeURIComponent(CONFIG.strategies.fresh.canonicalPool.jupiterDexes)}` : url;
+  }
+
+  expireFresh(now = Date.now()) {
+    const s = this.state; const fc = CONFIG.strategies.fresh;
+    const held = new Set(s.openTrades.map((t) => t.mint));
+    for (const [mint, f] of Object.entries(s.freshWatch)) {
+      if (held.has(mint)) continue;
+      if (now - f.poolCreatedAt > (fc.maxPoolAgeMin + 5) * MIN) {
+        delete s.freshWatch[mint];
+        if (!s.watchlist[mint]) { delete s.market[mint]; delete s.history[mint]; }
+      }
+    }
+    const list = Object.values(s.freshWatch).sort((a, b) => b.poolCreatedAt - a.poolCreatedAt || a.mint.localeCompare(b.mint));
+    for (const f of list.slice(fc.maxFreshWatch)) {
+      if (held.has(f.mint)) continue;
+      delete s.freshWatch[f.mint];
+      if (!s.watchlist[f.mint]) { delete s.market[f.mint]; delete s.history[f.mint]; }
+    }
+  }
+
+  // ---------- RANGE: 24h high / low from GeckoTerminal hourly candles (max 1 call per market tick) ----------
+  async fetchRanges(now = Date.now()) {
+    const rc = CONFIG.strategies.range; const s = this.state;
+    if (!rc || !rc.enabled) return 0;
+    // Skip (do not wait) when GT is backing off or discovery is already waiting: the 15-min scout is more important.
+    if (isBackingOff('api.geckoterminal.com') || this.running.discovery) return 0;
+    const need = [];
+    for (const [mint, m] of Object.entries(s.market)) {
+      if (!s.watchlist[mint] || !m || m.stale || !m.pairAddress) continue;
+      if (!(m.liquidityUsd >= rc.minLiquidityUsd)) continue;
+      const r = s.ranges[mint];
+      if (r && now - (r.triedAt || r.at) < rc.rangeRefreshMin * MIN) continue;
+      const own = s.rangeOwn[mint] || [];
+      if (own.length && now - own[0][0] >= 24 * 60 * MIN) continue; // own buckets already cover 24 h
+      need.push({ mint, at: r ? (r.triedAt || r.at) : 0 });
+    }
+    need.sort((a, b) => a.at - b.at || a.mint.localeCompare(b.mint));
+    let done = 0;
+    for (const { mint } of need.slice(0, rc.rangeFetchPerTick)) {
+      const m = s.market[mint];
+      const prev = s.ranges[mint] || {};
+      s.ranges[mint] = Object.assign(prev, { triedAt: now });
+      const res = await fetchJson(rc.rangeUrl.replace('{pool}', m.pairAddress).replace('{mint}', mint));
+      const list = res.ok && res.data && res.data.data && res.data.data.attributes && res.data.data.attributes.ohlcv_list;
+      const r = S.rangeFromCandles(list);
+      if (r) { Object.assign(s.ranges[mint], r, { at: now, candles: list.length, pool: m.pairAddress }); done++; }
+    }
+    for (const mint of Object.keys(s.ranges)) if (!s.watchlist[mint]) delete s.ranges[mint];
+    for (const mint of Object.keys(s.rangeOwn)) if (!s.watchlist[mint]) delete s.rangeOwn[mint];
+    return done;
+  }
+
+  // Own hourly high/low buckets from the 1-min samples (kept 25 h) – a 24h range that needs no GeckoTerminal call.
+  noteOwnRange(mint, now, price) {
+    const s = this.state;
+    const own = s.rangeOwn[mint] || (s.rangeOwn[mint] = []);
+    const hour = Math.floor(now / (60 * MIN)) * 60 * MIN;
+    const last = own[own.length - 1];
+    if (last && last[0] === hour) { last[1] = Math.max(last[1], price); last[2] = Math.min(last[2], price); } else own.push([hour, price, price]);
+    while (own.length && own[0][0] < now - 25 * 60 * MIN) own.shift();
+  }
+
+  // 24h range for the RANGE check: GeckoTerminal hourly candles (if fetched in the last 6 h) merged with the desk's
+  // own hourly buckets and samples; or own buckets alone once they cover >= 20 h. Otherwise no range (no trade).
+  rangeFor(mint, now = Date.now()) {
+    const s = this.state; const rc = CONFIG.strategies.range;
+    const r = s.ranges[mint];
+    const own = (s.rangeOwn[mint] || []).filter((b) => b[0] >= now - 24 * 60 * MIN);
+    const samples = (s.history[mint] || []).map((x) => x[1]);
+    const ownHi = Math.max(...own.map((b) => b[1]), ...samples); const ownLo = Math.min(...own.map((b) => b[2]), ...samples);
+    const gtOk = r && Number.isFinite(r.high) && Number.isFinite(r.low) && now - r.at <= (rc.gtRangeMaxAgeMin || 360) * MIN;
     if (gtOk) return { high: Math.max(r.high, ownHi), low: Math.min(r.low, ownLo), at: r.at, source: 'geckoterminal+own' };
     const covered = own.length ? (now - own[0][0]) / (60 * MIN) : 0;
     if (covered >= (rc.ownRangeMinHours || 20) && Number.isFinite(ownHi) && Number.isFinite(ownLo)) return { high: ownHi, low: ownLo, at: now, source: 'own' };
