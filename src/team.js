@@ -43,6 +43,10 @@ class Desk {
     for (const k of ['strategyRisk', 'signals', 'freshWatch', 'ranges', 'rangeOwn']) if (!state[k] || typeof state[k] !== 'object') state[k] = {};
     if (!Array.isArray(state.signalsHourly)) state.signalsHourly = [];
     if (!Array.isArray(state.freshAudit)) state.freshAudit = [];
+    if (!state.rugBans || typeof state.rugBans !== 'object') state.rugBans = { mints: {}, symbols: {} };
+    if (!state.rugBans.mints) state.rugBans.mints = {};
+    if (!state.rugBans.symbols) state.rugBans.symbols = {};
+    for (const tr of state.closedTrades || []) R.recordRugBan(state, tr, tr.closedAt || Date.now(), CONFIG.entry);
     this.applyTunerResets(Date.now());
     // saved TUNER overrides are re-applied inside the CURRENT floors / ceilings, and the saved values are clamped too
     const clampSaved = (target, ov, knobs) => {
@@ -302,7 +306,8 @@ class Desk {
   // One GeckoTerminal call per run (every 4 min), rotating 5-min trending pages.
   async runFreshDiscovery(now = Date.now()) {
     const fc = CONFIG.strategies.fresh;
-    if (!fc || !fc.enabled || this.running.fresh) return;
+    // Scout even while FRESH is paused so the watchlist stays warm; new buys stay off.
+    if (!fc || this.running.fresh) return;
     this.running.fresh = true;
     const s = this.state;
     try {
@@ -791,7 +796,7 @@ class Desk {
       // RISK
       this.agent('RISK', { status: 'working', lastRunAt: new Date().toISOString() });
       const now = Date.now();
-      const hyg = R.checkHygiene(c.mint, s.coinMemory, s.openTrades, CONFIG.entry, now);
+      const hyg = R.checkHygiene(c.mint, s.coinMemory, s.openTrades, CONFIG.entry, now, { symbol: sym, rugBans: s.rugBans });
       const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, size, now);
       const cool = S.checkStrategyCooldown(this.stratRisk(strat, now), now);
       this.agent('RISK', { status: 'idle', runs: s.agents.RISK.runs + 1 });
@@ -1229,6 +1234,9 @@ class Desk {
     const mem = s.coinMemory[t.mint] || (s.coinMemory[t.mint] = {});
     mem.lastTradeAt = now;
     if (ex.reason === 'STOP_LOSS') mem.stopLossAt = now;
+    if (R.recordRugBan(s, Object.assign({}, t, { pnlPct: p.pnlPct, pnlSol: p.pnlSol, exitReason: ex.reason, exitNote: ex.note }), now, CONFIG.entry)) {
+      this.say('CHIEF', `Rug ban: ${t.symbol || t.mint} (${ex.reason}, ${R.r2(p.pnlPct)}%). This mint is banned for good; ticker ${(t.symbol || '').toUpperCase() || 'n/a'} is banned for ${CONFIG.entry.rugBanSymbolDays} days.`, { mint: t.mint, symbol: t.symbol, reason: ex.reason, pnlPct: R.r2(p.pnlPct) }, 'info');
+    }
     const strat = S.strategyOf(t);
     let paused = false;
     if (!t.legacy) {

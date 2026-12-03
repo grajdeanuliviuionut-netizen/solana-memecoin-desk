@@ -198,13 +198,16 @@ async function withRangeOn(fn) {
 async function withDesk(fn, sellRatio = () => 0.996, extra = {}) {
   http._resetForTests();
   CONFIG.cost.reQuoteDelayMs = 0;
+  const prevFresh = CONFIG.strategies.fresh.enabled;
+  // Production FRESH is paused (QI rug, 3 Dec). Tests that buy FRESH turn it back on unless freshOff is set.
+  CONFIG.strategies.fresh.enabled = extra.freshOff ? false : true;
   const { Desk } = require('../src/team');
   const state = store.freshState();
   const desk = new Desk(state);
   const { f, seen } = stubFetch(Object.assign({ sellRatio }, extra));
   const real = globalThis.fetch; globalThis.fetch = f;
   const add = (mint, extra = {}) => { state.watchlist[mint] = { mint, symbol: mint.slice(0, 4), lastSeen: Date.now(), sources: [] }; state.market[mint] = { mint, symbol: mint.slice(0, 4), priceNative: 1, liquidityUsd: 3e6, pairAddress: `Pool-${mint}`, ...extra }; };
-  try { await fn({ desk, state, add, seen }); } finally { globalThis.fetch = real; }
+  try { await fn({ desk, state, add, seen }); } finally { CONFIG.strategies.fresh.enabled = prevFresh; globalThis.fetch = real; }
 }
 
 test('wallet: the four strategies share ONE paper wallet; sizes, cost caps and results are per strategy', async () => {
@@ -429,20 +432,21 @@ test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, n
     assert.equal(CONFIG.strategies.range.bottomZonePct, 20);       // cycle 2: can't loosen past the official rules
     assert.equal(CONFIG.strategies.range.minRangeWidthPct, 3);
     assert.equal(CONFIG.strategies.range.minLiquidityUsd, 1000000);
-    assert.equal(CONFIG.strategies.fresh.minTxns, 100);
+    // FRESH is paused, so the TUNER skips it (same as range). Knobs stay on the written rules.
+    assert.equal(CONFIG.strategies.fresh.minTxns, 150);
     assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 30000);
     assert.equal(CONFIG.entry.minLiquidityUsd, 80000);
     assert.equal(CONFIG.strategies.range.maxRoundTripPct, 0.5);
     assert.equal(CONFIG.strategies.fresh.sizeSol, 0.025);
     assert.equal(CONFIG.risk.maxOpenTrades, 3);
-    assert.ok(state.chat.some((m) => /\[fresh\] Loosened one step: .*minTxns 150 → 125/.test(m.text)));
-    assert.equal(state.tuner.byStrategy.fresh.overrides.minTxns, 100);
+    assert.ok(!state.chat.some((m) => /\[fresh\] Loosened/.test(m.text)));
+    assert.equal((state.tuner.byStrategy.fresh || {}).overrides, undefined);
     // restart re-applies each strategy's overrides
     const saved = JSON.parse(JSON.stringify(state.tuner));
     for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
     const s2 = store.freshState(); s2.tuner = saved; s2.test = state.test;
     new Desk(s2);
-    assert.equal(CONFIG.strategies.fresh.minTxns, 100);
+    assert.equal(CONFIG.strategies.fresh.minTxns, 150);
     // saved overrides below the new floors are clamped up on restart (e.g. the old loosened range / flush values)
     for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
     const s3 = store.freshState(); s3.test = state.test;
@@ -807,6 +811,8 @@ test('FRESH cycle 2: discovery adds only verified canonical graduates; market da
   http._resetForTests(); CONFIG.cost.reQuoteDelayMs = 0;
   const { Desk } = require('../src/team');
   const real = globalThis.fetch; globalThis.fetch = f;
+  const prevFresh = CONFIG.strategies.fresh.enabled;
+  CONFIG.strategies.fresh.enabled = true; // this test books a paper buy; production FRESH is paused
   const st = store.freshState();
   const desk = new Desk(st);
   try {
@@ -827,7 +833,7 @@ test('FRESH cycle 2: discovery adds only verified canonical graduates; market da
     assert.ok(quotes.length >= 2 && quotes.every((q) => q.includes('dexes=Pump.fun%20Amm')), quotes.join('\n'));
     const safetyMsg = st.chat.filter((m) => m.from === 'SAFETY' && /LP/.test(m.text)).pop();
     assert.ok(safetyMsg && /100% of the LP|LP 100|locked\/burned/.test(safetyMsg.text), safetyMsg && safetyMsg.text);
-  } finally { globalThis.fetch = real; http._resetForTests(); }
+  } finally { CONFIG.strategies.fresh.enabled = prevFresh; globalThis.fetch = real; http._resetForTests(); }
 });
 
 test('RANGE is switched off: no new paper buys, open trades would still be marked; status shows disabled', async () => {
@@ -922,4 +928,52 @@ test('FRESH audit: RugCheck fields are logged; vetoes (including serial creator)
     vc.enforce = true;
     vc.enforceAfter = prevAfter;
   }
+});
+
+test('FRESH is paused after the QI rug: no new paper buys; status shows disabled; open trades would still be marked', async () => {
+  assert.equal(CONFIG.strategies.fresh.enabled, false);
+  await withDesk(async ({ desk, state, add }) => {
+    add('FreshPaused1');
+    await desk.chiefConsider({ mint: 'FreshPaused1', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 0);
+    assert.match(state.decisions[state.decisions.length - 1].reason, /switched off/);
+    const st = desk.status();
+    assert.equal(st.strategies.fresh.enabled, false);
+    assert.equal(st.strategies.fresh.buying.reason, 'disabled');
+  }, () => 0.996, { freshOff: true });
+});
+
+test('a -100% or no-route rug exit permanently bans that mint and bans the ticker for 30 days', async () => {
+  const R = require('../src/rules');
+  assert.equal(CONFIG.entry.rugBanMinLossPct, -90);
+  assert.equal(CONFIG.entry.rugBanSymbolDays, 30);
+  const now = NOW;
+  const state = { rugBans: { mints: {}, symbols: {} }, coinMemory: {} };
+  const rug = { mint: 'FbsQM3qi1', symbol: 'QI', pnlPct: -100.33, exitReason: 'STOP_LOSS', exitNote: 'P&L -100.33% <= -10%' };
+  assert.equal(R.isRugExit(rug, CONFIG.entry), true);
+  assert.equal(R.isRugExit({ mint: 'Inu', symbol: 'inu', pnlPct: -11.88, exitReason: 'STOP_LOSS' }, CONFIG.entry), false);
+  assert.equal(R.isRugExit({ mint: 'RUN', symbol: 'RUNNER', pnlPct: -42.3, exitReason: 'QUOTE_FAILED', exitNote: 'Jupiter finds no route (liquidity gone): the rest is booked at 0 SOL' }, CONFIG.entry), true);
+  assert.equal(R.recordRugBan(state, rug, now, CONFIG.entry), true);
+  assert.ok(state.rugBans.mints['FbsQM3qi1']);
+  assert.ok(state.rugBans.symbols.QI);
+  assert.match(R.checkHygiene('FbsQM3qi1', state.coinMemory, [], CONFIG.entry, now, { symbol: 'QI', rugBans: state.rugBans }).reason, /mint banned after a -100%\/rug exit/);
+  // New mint, same ticker, 2 hours later (this is how the second QI was bought)
+  const twoH = now + 2 * 60 * MIN;
+  assert.match(R.checkHygiene('GrhkFJqi2', {}, [], CONFIG.entry, twoH, { symbol: 'QI', rugBans: state.rugBans }).reason, /ticker QI banned after a -100%\/rug exit/);
+  // After 30 days the ticker is free; the rugged mint stays banned
+  const later = now + 31 * 24 * 60 * MIN;
+  assert.equal(R.checkHygiene('GrhkFJqi2', {}, [], CONFIG.entry, later, { symbol: 'QI', rugBans: state.rugBans }).pass, true);
+  assert.equal(R.checkHygiene('FbsQM3qi1', state.coinMemory, [], CONFIG.entry, later, { symbol: 'QI', rugBans: state.rugBans }).pass, false);
+
+  // Desk seeds bans from earlier closed trades on restart, and will not re-buy the ticker
+  const { Desk } = require('../src/team');
+  await withDesk(async ({ desk, state, add }) => {
+    state.closedTrades.push({ mint: 'FbsQM3qi1', symbol: 'QI', pnlPct: -100.33, exitReason: 'STOP_LOSS', exitNote: 'P&L -100.33% <= -10%', closedAt: now, strategy: 'fresh' });
+    const d2 = new Desk(state);
+    assert.ok(state.rugBans.mints['FbsQM3qi1']);
+    add('GrhkFJqi2', { symbol: 'QI' });
+    await d2.chiefConsider({ mint: 'GrhkFJqi2', strategy: 'fresh', signal: sig('fresh ok') });
+    assert.equal(state.openTrades.length, 0, JSON.stringify(state.decisions.slice(-1)));
+    assert.match(state.decisions[state.decisions.length - 1].reason, /ticker QI banned|mint banned|rug exit/);
+  });
 });

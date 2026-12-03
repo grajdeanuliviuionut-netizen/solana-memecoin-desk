@@ -124,9 +124,53 @@ function checkMomentum(m, history, cfg, now) {
 }
 
 // ---------- 5. Hygiene (Risk Manager) ----------
-function checkHygiene(mint, coinMemory, openTrades, cfg, now) {
+function normSymbol(s) { return String(s || '').trim().toUpperCase(); }
+
+// A -100% dump, or a no-route quote failure booked at 0 SOL (liquidity gone). Ordinary stops (e.g. -12%) are not rugs.
+function isRugExit(t, cfg) {
+  if (!t) return false;
+  const thr = (cfg && cfg.rugBanMinLossPct != null) ? cfg.rugBanMinLossPct : -90;
+  if (isNum(t.pnlPct) && t.pnlPct <= thr) return true;
+  if (t.exitReason === 'QUOTE_FAILED' && /no route|booked at 0/i.test(t.exitNote || t.lastQuoteError || '')) return true;
+  return false;
+}
+
+function recordRugBan(state, trade, now, cfg) {
+  if (!state || !isRugExit(trade, cfg)) return false;
+  const bans = state.rugBans || (state.rugBans = { mints: {}, symbols: {} });
+  if (!bans.mints) bans.mints = {};
+  if (!bans.symbols) bans.symbols = {};
+  const mint = trade.mint;
+  if (mint && !bans.mints[mint]) bans.mints[mint] = { at: now, symbol: trade.symbol || null, reason: trade.exitReason || 'rug', pnlPct: trade.pnlPct };
+  const mem = (state.coinMemory && mint) ? (state.coinMemory[mint] || (state.coinMemory[mint] = {})) : null;
+  if (mem && !mem.rugBannedAt) mem.rugBannedAt = now;
+  const sym = normSymbol(trade.symbol);
+  const days = (cfg && cfg.rugBanSymbolDays != null) ? cfg.rugBanSymbolDays : 30;
+  if (sym) {
+    const until = days > 0 ? now + days * 24 * 60 * MIN : null;
+    const prev = bans.symbols[sym];
+    if (!prev || (until == null) || (prev.until != null && until > prev.until)) {
+      bans.symbols[sym] = { at: now, until, mint: mint || null, reason: trade.exitReason || 'rug' };
+    }
+  }
+  return true;
+}
+
+function checkHygiene(mint, coinMemory, openTrades, cfg, now, extra = {}) {
   const mem = (coinMemory && coinMemory[mint]) || {};
+  const symbol = extra && extra.symbol;
+  const bans = (extra && extra.rugBans) || {};
+  const mintBans = bans.mints || {};
+  const symbolBans = bans.symbols || {};
   if ((openTrades || []).some((t) => t.mint === mint)) return { pass: false, reason: 'already holding this coin', numbers: {} };
+  if (mem.rugBannedAt || (mint && mintBans[mint])) return { pass: false, reason: 'mint banned after a -100%/rug exit', numbers: {} };
+  const sym = normSymbol(symbol);
+  if (sym && symbolBans[sym]) {
+    const until = symbolBans[sym].until;
+    if (until == null || now < until) {
+      return { pass: false, reason: `ticker ${sym} banned after a -100%/rug exit`, numbers: {} };
+    }
+  }
   if (mem.lastTradeAt && now - mem.lastTradeAt < cfg.retradeCooldownHours * 60 * MIN) {
     return { pass: false, reason: `traded ${r2((now - mem.lastTradeAt) / (60 * MIN))} h ago (< ${cfg.retradeCooldownHours} h)`, numbers: {} };
   }
@@ -402,5 +446,5 @@ module.exports = {
   priceNear, windowHigh, windowLow, coverageMin,
   checkUniverse, checkTrend, checkPullback, checkBounce, checkMomentum, checkHygiene, checkRiskLimits,
   checkSafety, slimRugcheckReport, holderConcentration, creatorHoldPct, extractFreshAudit, freshRugVetoesActive, checkFreshRugVetoes,
-  checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
+  isRugExit, recordRugBan, normSymbol, checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
 };

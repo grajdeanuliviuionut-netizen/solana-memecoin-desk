@@ -146,6 +146,11 @@ const CONFIG = {
     // Hygiene
     retradeCooldownHours: 6,
     stopLossCooldownDays: 3,
+    // After a -100% / no-route rug exit: that mint is banned for good, and the same ticker
+    // is banned for rugBanSymbolDays (QI on 3 Dec: FbsQM3… dumped to a 0 SOL sell quote in 3 min,
+    // then a new mint with the same "QI" ticker and the same metadata URI was bought 1 h 45 min later).
+    rugBanMinLossPct: -90,
+    rugBanSymbolDays: 30,
     // Second entry type: momentum continuation (buy strength near the highs of an uptrend)
     momentum: {
       enabled: false,            // RETIRED for the 4-strategy test (too close to the live Phantom bot); code kept
@@ -341,7 +346,14 @@ const CONFIG = {
       takeProfitPct: 3, stopLossPct: -2.5, maxHoldMin: 180   // + exit when price reaches the range middle
     },
     fresh: {
-      enabled: true, sizeSol: 0.05, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees); 0.0002 SOL is 0.8% of 0.025 alone
+      // Paused 3 Dec 2026 17:21 UK after another FRESH rug: QI (FbsQM3…, pool 6tMyouh48…)
+      // closed STOP_LOSS at -100.33% / exit 0 SOL in 3.35 min (14:28–14:31 UK). It had passed
+      // LP lock (100% burned), RugCheck vetoes, serial-creator (RugCheck omitted creatorTokens)
+      // and the re-quote-gain cap (−0.08%). Jupiter still returned a dust sell quote (not a
+      // missing-route artefact). Improvement plan t24u: stop FRESH on another rug. Open trades
+      // still exit under the usual rules. Code is kept. Only Liviu or a later review may set
+      // enabled:true to resume.
+      enabled: false, sizeSol: 0.05, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees)
       minPoolAgeMin: 5, maxPoolAgeMin: 30,
       minLiquidityUsd: 30000,
       minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
@@ -411,7 +423,7 @@ const CONFIG = {
       // 5 of 6 fresh trades peaked +7% to +25% after costs, then collapsed (stops at -12% or quotes gone).
       // Once +5% was reached, sell at <= +1% rather than waiting for the +15% partial or the -10% stop.
       lockArmPct: 5, lockFloorPct: 1,
-      stopLossPct: -10, maxHoldMin: 45,
+      stopLossPct: -10, maxHoldMin: 45, // if still in profit at 45 min, trail off the peak instead of a hard TIME_LIMIT (QI #2 was +21% at the cap, at its peak)
       // 2 Dec 2026: cancel a fresh buy if the 2nd quote (5 s later) gives > 5% MORE tokens (price falling fast).
       // HEYCLAUDIA +30.5% -> -10.02% and INF +5.2% -> -12.72%; the fresh winner Warren was -0.03%.
       maxReQuoteTokenGainPct: 5
