@@ -158,7 +158,11 @@ test('fresh exits: profit lock once +5% then sell at <= +1%, -10% stop, half sol
   const after = t(10, { partials: [{ sol: 0.0287 }], legPeakPct: 30 });
   assert.equal(S.decideExitFresh(after, 18, 21, FR, NOW, 6).exit, false);          // 9 points off the peak
   assert.equal(S.decideExitFresh(after, 16, 20, FR, NOW, 6).reason, 'TRAIL_STOP'); // 10 points off
-  assert.equal(S.decideExitFresh(t(45), 3, null, FR, NOW, 6).reason, 'TIME_LIMIT');
+  // Still in profit at the 45-min cap: do not hard-exit (QI #2 was +21% at its peak). Trail off the peak instead.
+  assert.equal(S.decideExitFresh(t(45, { peakPnlPct: 21.16 }), 21.16, null, FR, NOW, 6).exit, false);
+  assert.equal(S.decideExitFresh(t(45, { peakPnlPct: 21.16 }), 11.16, null, FR, NOW, 6).reason, 'TRAIL_STOP');
+  assert.equal(S.decideExitFresh(t(45, { peakPnlPct: 3 }), 0, null, FR, NOW, 6).reason, 'TIME_LIMIT');
+  assert.equal(S.decideExitFresh(t(45), -1, null, FR, NOW, 6).reason, 'TIME_LIMIT');
   // P&L with a partial: 3 network fees, both sell amounts
   const pnl = S.tradePnl({ sizeSol: 0.05, realisedSol: 0.0287, partials: [{}] }, 0.03, 0.0001);
   assert.ok(Math.abs(pnl.pnlSol - (0.0287 + 0.03 - 0.0003 - 0.05)) < 1e-12);

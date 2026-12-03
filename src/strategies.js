@@ -225,7 +225,16 @@ function decideExitFresh(trade, pnlPct, legPct, cfg, now, maxQuoteFailures) {
     if (legPct <= cfg.stopLossPct) return { exit: true, reason: 'STOP_LOSS', note: `rest ${r2(legPct)}% <= ${cfg.stopLossPct}%` };
     if (legPct <= peak - cfg.trailPoints) return { exit: true, reason: 'TRAIL_STOP', note: `rest ${r2(legPct)}% is ${r2(peak - legPct)} points below its peak ${r2(peak)}% (trail ${cfg.trailPoints})` };
   }
-  if (heldMin >= cfg.maxHoldMin) return { exit: true, reason: 'TIME_LIMIT', note: `held ${r2(heldMin)} min >= ${cfg.maxHoldMin} min` };
+  if (heldMin >= cfg.maxHoldMin) {
+    // Still in profit at the cap (QI #2: +21.16% at its peak after 45 min): trail off the peak, don't hard-exit.
+    if (isNum(pnlPct) && pnlPct > 0) {
+      const peak = Math.max(isNum(trade.peakPnlPct) ? trade.peakPnlPct : pnlPct, pnlPct);
+      const trail = cfg.trailPoints || 10;
+      if (pnlPct <= peak - trail) return { exit: true, reason: 'TRAIL_STOP', note: `past ${cfg.maxHoldMin} min hold, P&L ${r2(pnlPct)}% is ${r2(peak - pnlPct)} points below peak ${r2(peak)}% (trail ${trail} instead of a hard time exit)` };
+      return { exit: false, reason: null };
+    }
+    return { exit: true, reason: 'TIME_LIMIT', note: `held ${r2(heldMin)} min >= ${cfg.maxHoldMin} min` };
+  }
   return { exit: false, reason: null };
 }
 

@@ -82,6 +82,9 @@ test('hygiene, risk limits, safety and cost checks', () => {
   assert.match(R.checkHygiene('A', mem, [], CONFIG.entry, NOW).reason, /traded/);
   assert.match(R.checkHygiene('B', mem, [], CONFIG.entry, NOW).reason, /stop loss/);
   assert.equal(R.checkHygiene('C', mem, [], CONFIG.entry, NOW).pass, true);
+  const bans = { mints: { RugMint: { at: NOW } }, symbols: { QI: { at: NOW, until: NOW + 30 * 24 * 60 * MIN } } };
+  assert.match(R.checkHygiene('RugMint', {}, [], CONFIG.entry, NOW, { rugBans: bans }).reason, /mint banned/);
+  assert.match(R.checkHygiene('OtherMint', {}, [], CONFIG.entry, NOW, { symbol: 'QI', rugBans: bans }).reason, /ticker QI banned/);
 
   const open3 = [{ sizeSol: 0.1 }, { sizeSol: 0.1 }, { sizeSol: 0.1 }];
   const base = { balanceSol: 2, openTrades: [], dayPnlSol: 0, cooldownUntil: 0 };

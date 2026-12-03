@@ -24,7 +24,8 @@ function freshState() {
     rugcheckCache: {}, // mint -> { at, report }
     openTrades: [],
     closedTrades: [],
-    coinMemory: {},    // mint -> { lastTradeAt, stopLossAt }
+    coinMemory: {},    // mint -> { lastTradeAt, stopLossAt, rugBannedAt }
+    rugBans: { mints: {}, symbols: {} }, // after a -100%/rug exit: mint banned for good, ticker banned for rugBanSymbolDays
     risk: { day: utcDay(now), dayPnlSol: 0, consecutiveLosses: 0, cooldownUntil: 0, reviewNeeded: false },
     chat: [],
     agents: {},
