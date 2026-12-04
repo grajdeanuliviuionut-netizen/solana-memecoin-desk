@@ -18,7 +18,9 @@ const CONFIG = {
   schedule: {
     discoveryEveryMs: 15 * 60 * 1000, // Scout: DexScreener lists + search, plus one GeckoTerminal 24h trending page
     marketEveryMs: 60 * 1000,         // Market Data: DexScreener snapshot + 1-min price sample
-    markEveryMs: 15 * 1000,           // Exit Monitor: fresh Jupiter sell quote per open trade
+    markEveryMs: 10 * 1000,           // Exit Monitor tick. Trades at/above +2.5% (or with the profit lock armed) are quoted every tick; others every markSlowEveryMs
+    markSlowEveryMs: 15 * 1000,       // default sell-quote gap for trades not yet in the fast band
+    fastMarkMinPct: 2.5,              // once current P&L or peak is >= +2.5%, quote every 10 s (flush + pullback; any open trade)
     reviewCheckEveryMs: 60 * 1000,    // how often we check whether the UTC day rolled over
     tunerEveryMs: 60 * 60 * 1000,     // TUNER: review entry knobs once an hour
     maxCandidatesPerScan: 8,          // CHIEF looks at most at 8 candidates per scan (signals are still all counted)
@@ -320,9 +322,10 @@ const CONFIG = {
       maxAboveLowPct: 3,          // cycle 2: 6 -> 3 – not more than 3% above it (otherwise the rebound already happened)
       requireM5Up: true,          // cycle 2: the last 5-min price change (DexScreener m5) must be > 0
       takeProfitPct: 5, stopLossPct: -4,
-      lockArmPct: 2.5, lockFloorPct: 1.5, // profit lock on quoted after-cost P&L – once +2.5% was reached, sell at <= +1.5%.
-                                          // 4 Dec 2026: floor 0.5 -> 1.5. BRUH (peak +2.6%) and mihao (peak +3.87%) armed the lock, but the 15-s
-                                          // quote had already fallen through +0.5% to -0.78% / -0.41%, so both armed trades closed red.
+      lockArmPct: 2.5, lockFloorPct: 1.0, // profit lock on quoted after-cost P&L – once +2.5% was reached, sell at <= +1%.
+                                          // 4 Dec 2026: floor 0.5 -> 1.5 after BRUH / mihao closed red (next 15-s quote had already
+                                          // fallen through +0.5%). Same day, Liviu (t31u): floor 1.5 -> 1.0, and quote every 10 s once
+                                          // a trade is >= +2.5% or the lock is armed, so a fast giveback is caught nearer the floor.
       notUpCheckMin: 30,          // at 30 min: sell if after-cost P&L <= 0
       maxHoldMin: 60              // hard cap if it was up at 30 min but never reached +5%
     },

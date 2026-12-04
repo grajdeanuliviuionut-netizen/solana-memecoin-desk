@@ -1131,7 +1131,21 @@ class Desk {
     this.save();
   }
 
-  // ---------- EXECUTOR: mark open trades every 15 s, exits ----------
+  // Once current P&L or peak is >= +2.5% (or the strategy's profit lock is armed), quote every 10 s.
+  // Other open trades stay on the 15 s gap. The tick itself is 10 s (CONFIG.schedule.markEveryMs).
+  needsFastMark(t) {
+    const minPct = CONFIG.schedule.fastMarkMinPct != null ? CONFIG.schedule.fastMarkMinPct : 2.5;
+    const pnl = Number.isFinite(t.pnlPct) ? t.pnlPct : null;
+    const peak = Number.isFinite(t.peakPnlPct) ? t.peakPnlPct : null;
+    if ((pnl != null && pnl >= minPct) || (peak != null && peak >= minPct)) return true;
+    const strat = S.strategyOf(t);
+    const cfg = (!t.legacy && strat === 'flush') ? CONFIG.strategies.flush
+      : (!t.legacy && strat === 'fresh') ? CONFIG.strategies.fresh
+      : CONFIG.exits;
+    return Boolean(cfg && Number.isFinite(cfg.lockArmPct) && peak != null && peak >= cfg.lockArmPct);
+  }
+
+  // ---------- EXECUTOR: mark open trades (10 s tick; 15 s default quote gap, 10 s when fast) ----------
   async runMark() {
     if (this.running.mark) return;
     this.running.mark = true;
@@ -1141,7 +1155,11 @@ class Desk {
       if (!s.openTrades.length) { this.agent('EXECUTOR', { status: 'idle' }); return; }
       this.agent('EXECUTOR', { status: 'working', lastRunAt: new Date().toISOString() });
       const fee = CONFIG.paper.networkFeeSolPerSwap;
+      const slowMs = CONFIG.schedule.markSlowEveryMs || 15 * 1000;
+      const started = Date.now();
       for (const t of s.openTrades.slice()) {
+        // lastQuoteAt at entry is a scaled estimate, not a mark-loop quote — always quote at least once.
+        if (!this.needsFastMark(t) && t.lastMarkQuoteAt && (started - t.lastMarkQuoteAt) < slowMs - 50) continue;
         const left = t.tokensLeftRaw || t.tokensRaw; // FRESH trades hold only the rest after a partial sell
         const res = await fetchJson(this.sellQuoteUrl(t.mint, left));
         const now = Date.now();
@@ -1149,12 +1167,13 @@ class Desk {
         if (res.ok && res.data && res.data.outAmount) {
           const sol = Number(res.data.outAmount) / 1e9;
           const p = S.tradePnl(t, sol, fee);
-          t.lastQuoteSol = sol; t.lastQuoteAt = now; t.pnlSol = p.pnlSol; t.pnlPct = p.pnlPct; t.quoteFailures = 0;
+          t.lastQuoteSol = sol; t.lastQuoteAt = now; t.lastMarkQuoteAt = now; t.pnlSol = p.pnlSol; t.pnlPct = p.pnlPct; t.quoteFailures = 0;
           pnlPct = p.pnlPct;
           if ((t.partials || []).length) legPct = S.restLegPct(t, sol);
         } else {
           t.quoteFailures = (t.quoteFailures || 0) + 1;
           t.lastQuoteError = res.error || 'no outAmount';
+          t.lastMarkQuoteAt = now;
           this.say('EXECUTOR', `Sell quote for ${t.symbol} failed (${t.quoteFailures}/${CONFIG.exits.maxQuoteFailures}): ${res.error || 'no outAmount'}`, null, 'error');
         }
         const ex = this.decideExitFor(t, pnlPct, legPct, now);

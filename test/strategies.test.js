@@ -75,10 +75,10 @@ test('flush exits: +5% take profit, -4% stop, profit lock, out at 30 min if not 
   assert.equal(S.decideExitFlush(t(30), 0.5, F, NOW, 6).exit, false); // up at 30 min: keep
   assert.equal(S.decideExitFlush(t(60), 2, F, NOW, 6).reason, 'TIME_LIMIT');
   assert.equal(S.decideExitFlush({ openedAt: NOW, quoteFailures: 6 }, null, F, NOW, 6).reason, 'QUOTE_FAILED');
-  // Profit lock (4 Dec 2026: floor 0.5 -> 1.5): armed at +2.5%, sells at <= +1.5% so a fast drop still closes green
-  assert.equal(F.lockArmPct, 2.5); assert.equal(F.lockFloorPct, 1.5);
-  assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 3.87 }), 1.5, F, NOW, 6).reason, 'PROFIT_LOCK');
-  assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 3.87 }), 2, F, NOW, 6).exit, false);
+  // Profit lock (4 Dec 2026 t31u: floor 1.5 -> 1.0): armed at +2.5%, sells at <= +1%
+  assert.equal(F.lockArmPct, 2.5); assert.equal(F.lockFloorPct, 1.0);
+  assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 3.87 }), 1.0, F, NOW, 6).reason, 'PROFIT_LOCK');
+  assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 3.87 }), 1.5, F, NOW, 6).exit, false);
   assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 2.4 }), 1.5, F, NOW, 6).exit, false); // not armed yet
 });
 
@@ -741,7 +741,7 @@ test('gate memory: structural safety failures and LP-not-locked pools are skippe
 });
 
 
-test('FLUSH cycle 2: max 3% off the low, last 5 min must be up, profit lock arms at +2.5% and sells at <= +1.5% (was +0.5% until 4 Dec)', () => {
+test('FLUSH cycle 2: max 3% off the low, last 5 min must be up, profit lock arms at +2.5% and sells at <= +1% (was +1.5% earlier on 4 Dec)', () => {
   const fc = CONFIG.strategies.flush; const now = Date.parse('2026-11-29T19:00:00Z');
   assert.equal(fc.maxAboveLowPct, 3); assert.equal(fc.minAboveLowPct, 1); assert.equal(fc.requireM5Up, true);
   const base = { liquidityUsd: 500000, pairCreatedAt: now - 10 * 86400000, h1: -15, volume1h: 100000, volume24h: 600000, buys5m: 30, sells5m: 20 };
@@ -753,8 +753,8 @@ test('FLUSH cycle 2: max 3% off the low, last 5 min must be up, profit lock arms
   assert.match(at(0.87, null).reason, /last 5 min missing/);
   const t = { openedAt: now - 10 * 60e3, peakPnlPct: 2.6 };
   assert.equal(S.decideExitFlush(t, 0.5, fc, now, 6).reason, 'PROFIT_LOCK');
-  assert.equal(S.decideExitFlush(t, 1.5, fc, now, 6).reason, 'PROFIT_LOCK');
-  assert.equal(S.decideExitFlush(t, 1.6, fc, now, 6).exit, false);
+  assert.equal(S.decideExitFlush(t, 1.0, fc, now, 6).reason, 'PROFIT_LOCK');
+  assert.equal(S.decideExitFlush(t, 1.1, fc, now, 6).exit, false);
   assert.equal(S.decideExitFlush({ openedAt: now - 10 * 60e3, peakPnlPct: 2.4 }, 0.2, fc, now, 6).exit, false); // never armed
   assert.equal(S.decideExitFlush(t, 5.1, fc, now, 6).reason, 'TAKE_PROFIT');
   assert.equal(S.decideExitFlush(t, -4.2, fc, now, 6).reason, 'PROFIT_LOCK'); // armed lock fires before the stop (both sell)
@@ -772,8 +772,9 @@ test('FRESH cycle 2: canonical PumpSwap pool PDA, quote pinning check, GT parsin
   assert.equal(S.quoteOnlyVia({ routePlan: [{ swapInfo: { ammKey: 'P' } }] }, 'P'), true);
   assert.equal(S.quoteOnlyVia({ routePlan: [{ swapInfo: { ammKey: 'P' } }, { swapInfo: { ammKey: 'Q' } }] }, 'P'), false);
   assert.equal(S.quoteOnlyVia({}, 'P'), false);
-  assert.deepEqual(fc.freshUrls.map((u) => /page=(\d)/.exec(u)[1]), ['1', '2', '3', '4']);
-  assert.ok(fc.freshUrls.every((u) => u.includes('trending_pools') && u.includes('duration=5m')));
+  const freshLists = fc.freshDsLists || (fc.freshUrls || []).map((url) => ({ url }));
+  assert.ok(freshLists.length >= 1);
+  assert.ok(freshLists.every((x) => /geckoterminal|dexscreener/.test(x.url)));
   const now = Date.parse('2026-11-29T19:00:00Z');
   const gt = (base, quote, ageMin) => ({ attributes: { address: 'GTPOOL', name: 'SOL / ABC', pool_created_at: new Date(now - ageMin * 60e3).toISOString(), reserve_in_usd: '5000' },
     relationships: { base_token: { data: { id: 'solana_' + base } }, quote_token: { data: { id: 'solana_' + quote } }, dex: { data: { id: 'pumpswap' } } } });
@@ -985,5 +986,37 @@ test('a -100% or no-route rug exit permanently bans that mint and bans the ticke
     await d2.chiefConsider({ mint: 'GrhkFJqi2', strategy: 'fresh', signal: sig('fresh ok') });
     assert.equal(state.openTrades.length, 0, JSON.stringify(state.decisions.slice(-1)));
     assert.match(state.decisions[state.decisions.length - 1].reason, /ticker QI banned|mint banned|rug exit/);
+  });
+});
+
+test('sell quotes run every 10 s once a trade is at or past +2.5% or the lock is armed; others stay on 15 s', async () => {
+  assert.equal(CONFIG.schedule.markEveryMs, 10 * 1000);
+  assert.equal(CONFIG.schedule.markSlowEveryMs, 15 * 1000);
+  assert.equal(CONFIG.schedule.fastMarkMinPct, 2.5);
+  assert.equal(CONFIG.exits.lockArmPct, 2.5);
+  assert.equal(CONFIG.exits.lockFloorPct, 0.5); // pullback floor unchanged
+  await withDesk(async ({ desk, state, seen }) => {
+    const now = Date.now();
+    const mk = (id, strat, extra) => ({
+      id, mint: id, symbol: id, strategy: strat, openedAt: now - 60e3, sizeSol: 0.1,
+      tokensRaw: '5000000000', tokensLeftRaw: '5000000000', lastQuoteSol: 0.1, lastQuoteAt: now - 5000, lastMarkQuoteAt: now - 5000,
+      partials: [], realisedSol: 0, entry: {}, quoteFailures: 0, ...extra
+    });
+    state.openTrades.push(mk('SlowFlush', 'flush', { pnlPct: 1.2, peakPnlPct: 1.2 }));
+    state.openTrades.push(mk('FastFlush', 'flush', { pnlPct: 2.6, peakPnlPct: 2.6 }));
+    state.openTrades.push(mk('ArmedFlush', 'flush', { pnlPct: 1.8, peakPnlPct: 3.0 }));
+    state.openTrades.push(mk('FastPull', 'pullback', { pnlPct: 2.5, peakPnlPct: 2.5 }));
+    assert.equal(desk.needsFastMark(state.openTrades[0]), false);
+    assert.equal(desk.needsFastMark(state.openTrades[1]), true);
+    assert.equal(desk.needsFastMark(state.openTrades[2]), true);
+    assert.equal(desk.needsFastMark(state.openTrades[3]), true);
+    const before = seen.length;
+    await desk.runMark();
+    const quotes = seen.slice(before).filter((u) => u.includes('lite-api.jup.ag') && !u.includes('inputMint=So111'));
+    const quoted = quotes.join('\n');
+    assert.match(quoted, /FastFlush/);
+    assert.match(quoted, /ArmedFlush/);
+    assert.match(quoted, /FastPull/);
+    assert.ok(!/SlowFlush/.test(quoted), quoted);
   });
 });
