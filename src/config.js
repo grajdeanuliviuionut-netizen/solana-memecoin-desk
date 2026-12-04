@@ -320,7 +320,9 @@ const CONFIG = {
       maxAboveLowPct: 3,          // cycle 2: 6 -> 3 – not more than 3% above it (otherwise the rebound already happened)
       requireM5Up: true,          // cycle 2: the last 5-min price change (DexScreener m5) must be > 0
       takeProfitPct: 5, stopLossPct: -4,
-      lockArmPct: 2.5, lockFloorPct: 0.5, // cycle 2: profit lock on quoted after-cost P&L – once +2.5% was reached, sell at <= +0.5%
+      lockArmPct: 2.5, lockFloorPct: 1.5, // profit lock on quoted after-cost P&L – once +2.5% was reached, sell at <= +1.5%.
+                                          // 4 Dec 2026: floor 0.5 -> 1.5. BRUH (peak +2.6%) and mihao (peak +3.87%) armed the lock, but the 15-s
+                                          // quote had already fallen through +0.5% to -0.78% / -0.41%, so both armed trades closed red.
       notUpCheckMin: 30,          // at 30 min: sell if after-cost P&L <= 0
       maxHoldMin: 60              // hard cap if it was up at 30 min but never reached +5%
     },

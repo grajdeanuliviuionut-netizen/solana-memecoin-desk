@@ -65,8 +65,8 @@ test('flush entry: each rule is enforced (age, liquidity, drop, heavy volume, bu
   assert.match(S.checkFlush({ ...m, priceNative: 0.93 }, h, F, NOW).reason, /rebound already happened/);
 });
 
-test('flush exits: +5% take profit, -4% stop, out at 30 min if not up, 60-min cap', () => {
-  const t = (heldMin) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0 });
+test('flush exits: +5% take profit, -4% stop, profit lock, out at 30 min if not up, 60-min cap', () => {
+  const t = (heldMin, extra = {}) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0, ...extra });
   assert.equal(S.decideExitFlush(t(5), 5, F, NOW, 6).reason, 'TAKE_PROFIT');
   assert.equal(S.decideExitFlush(t(5), -4, F, NOW, 6).reason, 'STOP_LOSS');
   assert.equal(S.decideExitFlush(t(5), 1, F, NOW, 6).exit, false);
@@ -75,6 +75,11 @@ test('flush exits: +5% take profit, -4% stop, out at 30 min if not up, 60-min ca
   assert.equal(S.decideExitFlush(t(30), 0.5, F, NOW, 6).exit, false); // up at 30 min: keep
   assert.equal(S.decideExitFlush(t(60), 2, F, NOW, 6).reason, 'TIME_LIMIT');
   assert.equal(S.decideExitFlush({ openedAt: NOW, quoteFailures: 6 }, null, F, NOW, 6).reason, 'QUOTE_FAILED');
+  // Profit lock (4 Dec 2026: floor 0.5 -> 1.5): armed at +2.5%, sells at <= +1.5% so a fast drop still closes green
+  assert.equal(F.lockArmPct, 2.5); assert.equal(F.lockFloorPct, 1.5);
+  assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 3.87 }), 1.5, F, NOW, 6).reason, 'PROFIT_LOCK');
+  assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 3.87 }), 2, F, NOW, 6).exit, false);
+  assert.equal(S.decideExitFlush(t(8, { peakPnlPct: 2.4 }), 1.5, F, NOW, 6).exit, false); // not armed yet
 });
 
 // ---------- BIG-COIN RANGE ----------
@@ -736,7 +741,7 @@ test('gate memory: structural safety failures and LP-not-locked pools are skippe
 });
 
 
-test('FLUSH cycle 2: max 3% off the low, last 5 min must be up, profit lock arms at +2.5% and sells at <= +0.5%', () => {
+test('FLUSH cycle 2: max 3% off the low, last 5 min must be up, profit lock arms at +2.5% and sells at <= +1.5% (was +0.5% until 4 Dec)', () => {
   const fc = CONFIG.strategies.flush; const now = Date.parse('2026-11-29T19:00:00Z');
   assert.equal(fc.maxAboveLowPct, 3); assert.equal(fc.minAboveLowPct, 1); assert.equal(fc.requireM5Up, true);
   const base = { liquidityUsd: 500000, pairCreatedAt: now - 10 * 86400000, h1: -15, volume1h: 100000, volume24h: 600000, buys5m: 30, sells5m: 20 };
@@ -748,7 +753,8 @@ test('FLUSH cycle 2: max 3% off the low, last 5 min must be up, profit lock arms
   assert.match(at(0.87, null).reason, /last 5 min missing/);
   const t = { openedAt: now - 10 * 60e3, peakPnlPct: 2.6 };
   assert.equal(S.decideExitFlush(t, 0.5, fc, now, 6).reason, 'PROFIT_LOCK');
-  assert.equal(S.decideExitFlush(t, 0.6, fc, now, 6).exit, false);
+  assert.equal(S.decideExitFlush(t, 1.5, fc, now, 6).reason, 'PROFIT_LOCK');
+  assert.equal(S.decideExitFlush(t, 1.6, fc, now, 6).exit, false);
   assert.equal(S.decideExitFlush({ openedAt: now - 10 * 60e3, peakPnlPct: 2.4 }, 0.2, fc, now, 6).exit, false); // never armed
   assert.equal(S.decideExitFlush(t, 5.1, fc, now, 6).reason, 'TAKE_PROFIT');
   assert.equal(S.decideExitFlush(t, -4.2, fc, now, 6).reason, 'PROFIT_LOCK'); // armed lock fires before the stop (both sell)
