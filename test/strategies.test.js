@@ -140,6 +140,21 @@ test('fresh entry: 5-30 min old, >= $30k, >= 150 trades, buys/sells >= 1.4', () 
   assert.match(S.checkFresh({ ...m, buys1h: 130, sells1h: 100 }, FR, NOW).reason, /buys\/sells/);
 });
 
+test('fresh discovery: DexScreener pairs are parsed and filtered (age, reserve, Solana SOL pair)', () => {
+  const { SOL_MINT } = require('../src/config');
+  const pair = (ageMin, reserve, extra = {}) => Object.assign({
+    chainId: 'solana', pairAddress: 'DsPool1', dexId: 'pumpswap', pairCreatedAt: NOW - ageMin * MIN,
+    liquidity: { usd: reserve },
+    baseToken: { address: 'NewMint111', symbol: 'NEW' },
+    quoteToken: { address: SOL_MINT, symbol: 'SOL' }
+  }, extra);
+  const f = S.freshMintFromDsPair(pair(8, 20000), NOW, FR, SOL_MINT);
+  assert.equal(f.mint, 'NewMint111'); assert.equal(f.symbol, 'NEW'); assert.equal(f.dsPool, 'DsPool1');
+  assert.equal(S.freshMintFromDsPair(pair(40, 20000), NOW, FR, SOL_MINT), null);
+  assert.equal(S.freshMintFromDsPair(pair(8, 5000), NOW, FR, SOL_MINT), null);
+  assert.equal(S.freshMintFromDsPair(pair(8, 20000, { chainId: 'ethereum' }), NOW, FR, SOL_MINT), null);
+});
+
 test('fresh discovery: GeckoTerminal new pools are parsed and filtered (age, reserve, Solana base token)', () => {
   const pool = (ageMin, reserve) => ({ attributes: { address: 'Pool1', name: 'NEW / SOL', pool_created_at: new Date(NOW - ageMin * MIN).toISOString(), reserve_in_usd: String(reserve) },
     relationships: { base_token: { data: { id: 'solana_NewMint111' } }, quote_token: { data: { id: 'solana_So11111111111111111111111111111111111111112' } } } });
@@ -772,9 +787,11 @@ test('FRESH cycle 2: canonical PumpSwap pool PDA, quote pinning check, GT parsin
   assert.equal(S.quoteOnlyVia({ routePlan: [{ swapInfo: { ammKey: 'P' } }] }, 'P'), true);
   assert.equal(S.quoteOnlyVia({ routePlan: [{ swapInfo: { ammKey: 'P' } }, { swapInfo: { ammKey: 'Q' } }] }, 'P'), false);
   assert.equal(S.quoteOnlyVia({}, 'P'), false);
-  const freshLists = fc.freshDsLists || (fc.freshUrls || []).map((url) => ({ url }));
-  assert.ok(freshLists.length >= 1);
-  assert.ok(freshLists.every((x) => /geckoterminal|dexscreener/.test(x.url)));
+  assert.ok((fc.freshDsLists || []).every((x) => x.url.includes('dexscreener.com')));
+  assert.ok((fc.freshDsLists || []).some((x) => /token-boosts\/latest/.test(x.url)));
+  assert.ok((fc.freshDsLists || []).some((x) => /token-profiles\/latest/.test(x.url)));
+  assert.deepEqual(fc.freshSearch, ['pump']);
+  assert.equal(fc.freshUrls, undefined);
   const now = Date.parse('2026-11-29T19:00:00Z');
   const gt = (base, quote, ageMin) => ({ attributes: { address: 'GTPOOL', name: 'SOL / ABC', pool_created_at: new Date(now - ageMin * 60e3).toISOString(), reserve_in_usd: '5000' },
     relationships: { base_token: { data: { id: 'solana_' + base } }, quote_token: { data: { id: 'solana_' + quote } }, dex: { data: { id: 'pumpswap' } } } });
@@ -783,19 +800,19 @@ test('FRESH cycle 2: canonical PumpSwap pool PDA, quote pinning check, GT parsin
   assert.equal(S.freshMintFromGtPool(gt('Xpump', SOL_MINT, 45), now, fc, SOL_MINT), null); // older than 30 min
 });
 
-test('FRESH cycle 2: discovery adds only verified canonical graduates; market data, LP check and buy quotes are pinned to that pool', async () => {
+test('FRESH cycle 2: DexScreener discovery adds only verified canonical graduates; market data, LP check and buy quotes are pinned to that pool', async () => {
   const { SOL_MINT } = require('../src/config');
   const fc = CONFIG.strategies.fresh;
   const MINT = '6wypr7QfYzmN3aQ7JnCXLgBWCQZDJ2uGGHuw3Kq7pump'; const POOL = '8GhU9seoX3SkwthDMDz9gLnR8tasbsZjfYcMfXZtyUyL';
   const { decodeBase58 } = require('../src/oncurve');
   const acct = (() => { const d = Buffer.alloc(301); Buffer.from(decodeBase58(MINT)).copy(d, 43); Buffer.from(decodeBase58(SOL_MINT)).copy(d, 75); d.fill(7, 107, 139); d.writeBigUInt64LE(4193388282604n, 203); return d.toString('base64'); })();
   const now = Date.now();
-  const gtPage = { data: [
-    { attributes: { address: 'SIDEPOOL', name: 'KB / SOL', pool_created_at: new Date(now - 8 * 60e3).toISOString(), reserve_in_usd: '40000' },
-      relationships: { base_token: { data: { id: 'solana_' + MINT } }, quote_token: { data: { id: 'solana_' + SOL_MINT } }, dex: { data: { id: 'meteora-damm-v2' } } } },
-    { attributes: { address: 'HANDPOOL', name: 'HM / SOL', pool_created_at: new Date(now - 8 * 60e3).toISOString(), reserve_in_usd: '40000' },
-      relationships: { base_token: { data: { id: 'solana_HandMadeMint111' } }, quote_token: { data: { id: 'solana_' + SOL_MINT } }, dex: { data: { id: 'pumpswap' } } } }
-  ] };
+  const dsPairs = [
+    { chainId: 'solana', pairAddress: 'SIDEPOOL', dexId: 'meteora', pairCreatedAt: now - 8 * 60e3, liquidity: { usd: 40000 },
+      baseToken: { address: MINT, symbol: 'KB' }, quoteToken: { address: SOL_MINT, symbol: 'SOL' } },
+    { chainId: 'solana', pairAddress: 'HANDPOOL', dexId: 'pumpswap', pairCreatedAt: now - 8 * 60e3, liquidity: { usd: 40000 },
+      baseToken: { address: 'HandMadeMint111', symbol: 'HM' }, quoteToken: { address: SOL_MINT, symbol: 'SOL' } }
+  ];
   const quotes = [];
   const rpc = async (init) => {
     const b = JSON.parse(init.body);
@@ -806,7 +823,10 @@ test('FRESH cycle 2: discovery adds only verified canonical graduates; market da
   };
   const f = async (url, init) => {
     const u = String(url);
-    if (u.includes('geckoterminal')) return { status: 200, ok: true, json: async () => gtPage };
+    if (u.includes('geckoterminal')) return { status: 599, ok: false, json: async () => ({ error: 'GT must not be called' }) };
+    if (u.includes('token-profiles') || u.includes('token-boosts') || u.includes('latest/dex/search')) {
+      return { status: 200, ok: true, json: async () => u.includes('search') ? { pairs: dsPairs } : dsPairs };
+    }
     if (u.includes('mainnet-beta')) return rpc(init);
     if (u.includes('dexscreener.com/tokens')) return { status: 200, ok: true, json: async () => [
       { pairAddress: 'SIDEPOOL', dexId: 'meteora', baseToken: { address: MINT, symbol: 'KB' }, quoteToken: { address: SOL_MINT }, priceNative: '1', liquidity: { usd: 900000 }, pairCreatedAt: now - 8 * 60e3, txns: { h1: { buys: 500, sells: 100 } } }] };
@@ -830,7 +850,7 @@ test('FRESH cycle 2: discovery adds only verified canonical graduates; market da
     await desk.runFreshDiscovery(now);
     assert.deepEqual(Object.keys(st.freshWatch), [MINT]);                       // hand-made non-pump coin skipped
     assert.equal(st.freshWatch[MINT].pool, POOL); assert.equal(st.freshWatch[MINT].pinned, true);
-    assert.equal(st.freshWatch[MINT].listedVia, 'meteora-damm-v2 side pool');
+    assert.equal(st.freshWatch[MINT].listedVia, 'meteora side pool');
     assert.equal(st.freshScout.notPump, 1);
     assert.equal(st.lpCache[POOL].info.lockedPct, 100);
     desk.scanForEntries = async () => {}; desk.backfillHistory = async () => {}; desk.fetchRanges = async () => 0;
@@ -987,6 +1007,40 @@ test('a -100% or no-route rug exit permanently bans that mint and bans the ticke
     assert.equal(state.openTrades.length, 0, JSON.stringify(state.decisions.slice(-1)));
     assert.match(state.decisions[state.decisions.length - 1].reason, /ticker QI banned|mint banned|rug exit/);
   });
+});
+
+test('while FRESH is paused, coins that pass the entry rules still get would-veto and fake-volume audit lines, and no paper buy', async () => {
+  assert.equal(CONFIG.strategies.fresh.enabled, false);
+  const R = require('../src/rules');
+  const dirty = (mint, base) => Object.assign({}, base, {
+    creator: 'Creator11111111111111111111111111111111111',
+    creatorBalance: 600, token: { supply: 10000 },
+    graphInsidersDetected: 4,
+    insiderNetworks: [{ id: 'n1', size: 6, type: 'trade', activeAccounts: 3 }],
+    risks: [{ name: 'Bundle', level: 'danger', value: '' }],
+    tokenMeta: { mutable: true }
+  });
+  await withDesk(async ({ desk, state, add }) => {
+    const now = Date.now();
+    const mint = 'FreshPausedAudit1111111111111111111111111';
+    add(mint, { symbol: 'FPA', pairCreatedAt: now - 10 * MIN, liquidityUsd: 60000, buys1h: 200, sells1h: 50, buyers1h: 5, pairAddress: 'Pool-' + mint });
+    delete state.watchlist[mint]; // established watch list would hide it from the FRESH scan
+    state.market[mint].symbol = 'FPA';
+    state.market[mint].pairCreatedAt = now - 10 * MIN;
+    state.market[mint].buys1h = 200; state.market[mint].sells1h = 50; state.market[mint].buyers1h = 5;
+    state.freshWatch[mint] = { mint, pool: 'Pool-' + mint, pinned: true, symbol: 'FPA', poolCreatedAt: now - 10 * MIN };
+    await desk.scanForEntries();
+    assert.equal(state.openTrades.length, 0);
+    assert.ok(state.freshAudit.length >= 1, 'expected a paused audit entry, got ' + state.freshAudit.length);
+    const chat = state.chat.map((m) => m.text).join('\n');
+    assert.match(chat, /FRESH audit FPA/);
+    assert.match(chat, /would veto:/);
+    assert.match(chat, /buying paused/);
+    assert.match(chat, /fake-volume hint|fakeVol=50/);
+    assert.equal(desk.status().strategies.fresh.buying.reason, 'disabled');
+    assert.equal(desk.status().freshAudit.count, state.freshAudit.length);
+    assert.equal(state.freshAudit[0].paused, true);
+  }, () => 0.996, { freshOff: true, rugcheck: dirty });
 });
 
 test('sell quotes run every 10 s once a trade is at or past +2.5% or the lock is armed; others stay on 15 s', async () => {

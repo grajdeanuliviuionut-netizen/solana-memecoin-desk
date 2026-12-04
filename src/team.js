@@ -18,7 +18,7 @@ const MIN = 60 * 1000;
 
 const ROSTER = {
   CHIEF:       { title: 'Chief', job: 'Receives every report, has the final say on each buy (only if every required agent approved). Optional AI second opinion that can only block.' },
-  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min discovers Solana coins from DexScreener (token profiles, boosts and search) plus one GeckoTerminal 24h trending page, keeps a watch list of up to 300 base-token mints, drops coins unseen for 6 h. Every 4 min reads one GeckoTerminal 5-min trending page for the FRESH watch list. Per-coin prices come from DexScreener; GeckoTerminal is kept for trending and hourly 24h-range candles.' },
+  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min discovers Solana coins from DexScreener (token profiles, boosts and search), keeps a watch list of up to 300 base-token mints, drops coins unseen for 6 h. Every 4 min reads DexScreener profiles, boosts and a short search for the FRESH watch list (still runs while FRESH buying is paused). Per-coin prices come from DexScreener. GeckoTerminal is not used for discovery; its hourly candles are a non-blocking RANGE fallback only, and RANGE is paused.' },
   MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
   TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
   BOUNCE:      { title: 'Setup Detector', job: 'Runs the four test strategies on every coin: pullback (4-16% pullback with a bounce), flush rebound, big-coin range and fresh pools. Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
@@ -193,7 +193,7 @@ class Desk {
       const skipMints = new Set(cfg.skipMints);
       const skipRe = new RegExp(cfg.skipSymbolPattern, 'i');
       const now = Date.now();
-      let dsOk = 0; let dsFail = 0; let gtOk = 0; let gtFail = 0; let seen = 0; let added = 0; let skipped = 0;
+      let dsOk = 0; let dsFail = 0; let seen = 0; let added = 0; let skipped = 0;
       const addMint = (mint, symbol, name, source, extra = {}) => {
         if (!mint || skipMints.has(mint) || (symbol && skipRe.test(symbol))) { skipped++; return; }
         seen++;
@@ -242,26 +242,6 @@ class Desk {
         const pairs = Array.isArray(res.data.pairs) ? res.data.pairs : (Array.isArray(res.data) ? res.data : []);
         for (const pair of pairs) ingestDsPair(pair, 'ds-search');
       }
-      if (cfg.trendingUrl) {
-        const res = await fetchJson(cfg.trendingUrl, { waitOnBackoff: true }); // wait out a 60 s GT 429 back-off
-        if (!res.ok || !res.data || !Array.isArray(res.data.data)) { gtFail++; this.say('SCOUT', `GeckoTerminal trending failed: ${res.error || 'bad payload'}`, { url: 'trending_pools 24h' }, 'error'); }
-        else {
-          gtOk++;
-          for (const pool of res.data.data) {
-            const baseId = pool.relationships && pool.relationships.base_token && pool.relationships.base_token.data && pool.relationships.base_token.data.id;
-            if (!baseId || !baseId.startsWith('solana_')) continue;
-            const mint = baseId.slice('solana_'.length);
-            const name = (pool.attributes && pool.attributes.name) || '';
-            const symbol = name.split(' / ')[0].trim();
-            const tx = pool.attributes && pool.attributes.transactions;
-            const h1 = tx && (tx.h1 || tx.h24);
-            addMint(mint, symbol, name, 'gt-trending', {
-              geckoPool: pool.attributes && pool.attributes.address,
-              buyers1h: h1 && h1.buyers != null ? Number(h1.buyers) : undefined
-            });
-          }
-        }
-      }
       // big-coin seeds (kept even while RANGE is paused; no extra API call; always re-seen)
       for (const [mint, symbol] of cfg.seedMints || []) {
         const w = s.watchlist[mint];
@@ -284,14 +264,12 @@ class Desk {
       }
       s.lastDiscoveryAt = new Date().toISOString();
       const size = Object.keys(s.watchlist).length;
-      const allFailed = (dsOk + gtOk) === 0 && (dsFail + gtFail) > 0;
+      const allFailed = dsOk === 0 && dsFail > 0;
       this.agent('SCOUT', { status: allFailed ? 'error' : 'idle', runs: s.agents.SCOUT.runs + 1 });
       if (allFailed) this.agentError('SCOUT', 'all discovery calls failed');
-      this.say('SCOUT', `Discovery done: DexScreener ${dsOk} ok / ${dsFail} failed, GeckoTerminal trending ${gtOk} ok / ${gtFail} failed, ${seen} tokens seen, ${added} new coins, ${dropped} dropped, ${skipped} SOL/stable/LST skipped. Watch list: ${size}.`,
-        { dexscreener: { ok: dsOk, failed: dsFail }, geckoterminal: { ok: gtOk, failed: gtFail }, seen, added, dropped, watchlist: size }, 'report', 'CHIEF');
-      const gt = rateLine('api.geckoterminal.com');
+      this.say('SCOUT', `Discovery done: DexScreener ${dsOk} ok / ${dsFail} failed, ${seen} tokens seen, ${added} new coins, ${dropped} dropped, ${skipped} SOL/stable/LST skipped. Watch list: ${size}.`,
+        { dexscreener: { ok: dsOk, failed: dsFail }, seen, added, dropped, watchlist: size }, 'report', 'CHIEF');
       const ds = rateLine('api.dexscreener.com');
-      console.log(`[gt] discovery ok=${gt.ok} fail=${gt.fail} gapMs=${gt.gapMs} backingOff=${gt.backingOff} backoffMsLeft=${gt.backoffMsLeft} lastError=${gt.lastError || 'none'}`);
       console.log(`[ds] discovery ok=${ds.ok} fail=${ds.fail} gapMs=${ds.gapMs} backingOff=${ds.backingOff} backoffMsLeft=${ds.backoffMsLeft} lastError=${ds.lastError || 'none'} watchlist=${size}`);
       this.save();
     } catch (e) {
@@ -303,53 +281,103 @@ class Desk {
   }
 
   // ---------- SCOUT: fresh pools (FRESH strategy) ----------
-  // One GeckoTerminal call per run (every 4 min), rotating 5-min trending pages.
+  // DexScreener profiles, boosts and a short search every 4 min. Scout even while FRESH is paused
+  // so the watchlist stays warm and would-veto audit lines keep being logged; new buys stay off.
   async runFreshDiscovery(now = Date.now()) {
     const fc = CONFIG.strategies.fresh;
-    // Scout even while FRESH is paused so the watchlist stays warm; new buys stay off.
     if (!fc || this.running.fresh) return;
     this.running.fresh = true;
     const s = this.state;
     try {
-      const url = fc.freshUrls[(this.freshTurn || 0) % fc.freshUrls.length];
-      this.freshTurn = (this.freshTurn || 0) + 1;
-      const res = await fetchJson(url, { waitOnBackoff: true }); // wait out a 60 s 429 back-off instead of skipping the scout
-      if (!res.ok || !res.data || !Array.isArray(res.data.data)) { this.agentError('SCOUT', `fresh pools: ${res.error || 'bad payload'}`); return; }
       const skipMints = new Set(CONFIG.discovery.skipMints);
       const skipRe = new RegExp(CONFIG.discovery.skipSymbolPattern, 'i');
-      let added = 0; let notPump = 0; let notGraduate = 0; let resolves = 0;
       const cc = fc.canonicalPool;
-      for (const pool of res.data.data) {
+      const lists = fc.freshDsLists || [];
+      const searchUrl = (CONFIG.discovery.dexscreenerSearchUrl || 'https://api.dexscreener.com/latest/dex/search?q={q}');
+      let dsOk = 0; let dsFail = 0; let added = 0; let notPump = 0; let notGraduate = 0; let resolves = 0; let listed = 0;
+      const byMint = {};
+      const considerPair = (pair, source) => {
+        const g = S.freshMintFromDsPair(pair, now, fc, SOL_MINT);
+        if (!g || skipMints.has(g.mint) || skipRe.test(g.symbol)) return;
+        if (s.watchlist[g.mint] || s.freshWatch[g.mint]) return;
+        const prev = byMint[g.mint];
+        if (!prev || (g.dsReserveUsd || 0) > (prev.dsReserveUsd || 0)) byMint[g.mint] = Object.assign({}, g, { listedVia: source });
+      };
+      const pendingMints = []; // profile/boost rows with no pair payload yet
+      const considerToken = (row, source) => {
+        if (!row) return;
+        const chain = row.chainId || row.chain;
+        if (chain && chain !== 'solana') return;
+        const mint = row.tokenAddress || row.address || (row.token && (row.token.address || row.token.tokenAddress));
+        if (!mint || s.watchlist[mint] || s.freshWatch[mint] || byMint[mint] || skipMints.has(mint)) return;
+        const symbol = row.symbol || (row.token && row.token.symbol) || '';
+        if (symbol && skipRe.test(symbol)) return;
+        pendingMints.push({ mint, symbol, source });
+      };
+      for (const item of lists) {
+        const res = await fetchJson(item.url);
+        if (!res.ok || res.data == null) { dsFail++; this.say('SCOUT', `Fresh DexScreener ${item.source} failed: ${res.error || 'bad payload'}`, { url: item.url.replace('https://api.dexscreener.com', '') }, 'error'); continue; }
+        dsOk++;
+        const rows = Array.isArray(res.data) ? res.data : (res.data.pairs || res.data.tokens || res.data.boosts || []);
+        listed += rows.length;
+        for (const row of rows) {
+          if (row && row.baseToken && row.quoteToken) considerPair(row, item.source);
+          else considerToken(row, item.source);
+        }
+      }
+      for (const q of fc.freshSearch || []) {
+        const res = await fetchJson(searchUrl.replace('{q}', encodeURIComponent(q)));
+        if (!res.ok || res.data == null) { dsFail++; this.say('SCOUT', `Fresh DexScreener search failed: ${res.error || 'bad payload'}`, { q }, 'error'); continue; }
+        dsOk++;
+        const pairs = Array.isArray(res.data.pairs) ? res.data.pairs : (Array.isArray(res.data) ? res.data : []);
+        listed += pairs.length;
+        for (const pair of pairs) considerPair(pair, 'ds-search:' + q);
+      }
+      // Profile/boost rows are often mint-only: one tokens/v1 batch fills age + liquidity so we do not loosen the watch filters.
+      const need = pendingMints.filter((x, i, a) => a.findIndex((y) => y.mint === x.mint) === i).slice(0, 30);
+      if (need.length) {
+        const res = await fetchJson(CONFIG.market.dexscreenerUrl.replace('{mints}', need.map((x) => x.mint).join(',')));
+        if (!res.ok || !Array.isArray(res.data)) dsFail++;
+        else {
+          dsOk++;
+          const srcByMint = Object.fromEntries(need.map((x) => [x.mint, x.source]));
+          for (const pair of res.data) {
+            const mint = pair && pair.baseToken && pair.baseToken.address;
+            considerPair(pair, srcByMint[mint] || 'ds-tokens');
+          }
+        }
+      }
+      for (const g of Object.values(byMint)) {
         if (cc && cc.enabled) {
-          const g = S.freshMintFromGtPool(pool, now, fc, SOL_MINT);
-          if (!g || skipMints.has(g.mint) || skipRe.test(g.symbol) || s.watchlist[g.mint] || s.freshWatch[g.mint]) continue;
-          if (!g.mint.endsWith(cc.mintSuffix)) { notPump++; continue; }      // Meteora / hand-made coins: not a pump.fun graduate
+          if (!g.mint.endsWith(cc.mintSuffix)) { notPump++; continue; }
           const neg = (s.freshResolve || (s.freshResolve = {}))[g.mint];
           if (neg && now - neg.at < cc.failCacheMin * MIN) continue;
           if (resolves >= cc.maxResolvesPerRun) break;
           resolves++;
           const r = await this.resolveCanonicalPool(g.mint, now);
           if (!r.ok) { s.freshResolve[g.mint] = { at: now, reason: r.reason }; notGraduate++; continue; }
-          const tx = pool.attributes && pool.attributes.transactions;
-          const h1 = tx && (tx.h1 || tx.h24 || tx.m30);
           s.freshWatch[g.mint] = { mint: g.mint, quote: SOL_MINT, pool: r.pool, pinned: true, symbol: g.symbol,
-            // pool age: GT's own date if GT listed the canonical pool, else provisional until DexScreener gives pairCreatedAt
-            poolCreatedAt: g.gtPoolCreatedAt, ageFromCanonical: g.gtPool === r.pool,
-            reserveUsd: g.gtPool === r.pool ? g.gtReserveUsd : null, listedVia: g.gtPool === r.pool ? 'canonical' : `${g.dex || 'other'} side pool`,
-            lpBurnedPct: r.burnedPct, firstSeen: now,
-            buyers1h: h1 && h1.buyers != null ? Number(h1.buyers) : undefined };
+            poolCreatedAt: g.dsPool === r.pool ? g.dsPoolCreatedAt : g.dsPoolCreatedAt,
+            ageFromCanonical: g.dsPool === r.pool,
+            reserveUsd: g.dsPool === r.pool ? g.dsReserveUsd : g.dsReserveUsd,
+            listedVia: g.dsPool === r.pool ? 'canonical' : `${g.dex || g.listedVia || 'other'} side pool`,
+            lpBurnedPct: r.burnedPct, firstSeen: now };
           added++;
           continue;
         }
-        const f = S.freshFromGtPool(pool, now, fc);
-        if (!f || skipMints.has(f.mint) || skipRe.test(f.symbol) || f.quote !== SOL_MINT) continue;
-        if (s.watchlist[f.mint]) continue; // established coin, not a fresh pool
-        if (!s.freshWatch[f.mint]) { s.freshWatch[f.mint] = Object.assign(f, { firstSeen: now }); added++; }
+        if (s.watchlist[g.mint]) continue;
+        if (!s.freshWatch[g.mint]) {
+          s.freshWatch[g.mint] = { mint: g.mint, quote: SOL_MINT, pool: g.dsPool, symbol: g.symbol,
+            poolCreatedAt: g.dsPoolCreatedAt, reserveUsd: g.dsReserveUsd, listedVia: g.listedVia, firstSeen: now };
+          added++;
+        }
       }
-      if (s.freshResolve) for (const [k, v] of Object.entries(s.freshResolve)) if (now - v.at > cc.failCacheMin * MIN) delete s.freshResolve[k];
-      s.freshScout = { at: new Date(now).toISOString(), url: (/page=(\d+)/.exec(url) || [])[1] || url, pools: res.data.data.length, added, notPump, notGraduate, resolves };
+      if (s.freshResolve) for (const [k, v] of Object.entries(s.freshResolve)) if (now - v.at > (cc && cc.failCacheMin * MIN || 0)) delete s.freshResolve[k];
+      s.freshScout = { at: new Date(now).toISOString(), source: 'dexscreener', lists: lists.length, searches: (fc.freshSearch || []).length, pools: listed, added, notPump, notGraduate, resolves, dsOk, dsFail };
       this.expireFresh(now);
-      if (added) this.say('SCOUT', `Fresh pools: ${added} new pool(s) added from GeckoTerminal ${url.includes('new_pools') ? 'new pools' : '5-min trending (page ' + (/page=(\d+)/.exec(url) || [])[1] + ')'}. Fresh watch list: ${Object.keys(s.freshWatch).length}.`, { added, freshWatch: Object.keys(s.freshWatch).length }, 'report');
+      const ds = rateLine('api.dexscreener.com');
+      console.log(`[ds] fresh ok=${ds.ok} fail=${ds.fail} backingOff=${ds.backingOff} added=${added} listed=${listed} notPump=${notPump} notGraduate=${notGraduate}`);
+      if (added) this.say('SCOUT', `Fresh pools: ${added} new pool(s) added from DexScreener. Fresh watch list: ${Object.keys(s.freshWatch).length}.`, { added, freshWatch: Object.keys(s.freshWatch).length, notPump, notGraduate }, 'report');
     } catch (e) {
       this.agentError('SCOUT', `fresh pools: ${e.message}`);
     } finally {
@@ -684,7 +712,8 @@ class Desk {
           if (r.stage !== 'universe') univ.range++;
           if (r.pass) byStrat.range.push(mk('range', mint, r));
         }
-      } else if (s.freshWatch[mint] && on('fresh')) {
+      } else if (s.freshWatch[mint]) {
+        // Still evaluate FRESH while buying is paused, so would-veto / fake-volume audit lines keep being logged.
         const fw = s.freshWatch[mint]; const ccOn = CONFIG.strategies.fresh.canonicalPool && CONFIG.strategies.fresh.canonicalPool.enabled;
         const r = ccOn && !(fw.pinned && m.pairAddress === fw.pool)
           ? { pass: false, stage: 'universe', reason: 'canonical PumpSwap pool not resolved / not in market data', numbers: {} }
@@ -719,8 +748,10 @@ class Desk {
     const rot = s.scanCount % order.length;
     const turn = order.slice(rot).concat(order.slice(0, rot));
     for (const k of turn) byStrat[k].sort((a, b) => (s.market[b.mint].liquidityUsd || 0) - (s.market[a.mint].liquidityUsd || 0) || a.mint.localeCompare(b.mint));
+    // Paused strategies (FRESH, RANGE) stay out of the 8 buy slots so they cannot crowd out live strategies.
+    const buyKeys = turn.filter(on);
     const candidates = [];
-    for (let i = 0; turn.some((k) => byStrat[k][i]); i++) for (const k of turn) if (byStrat[k][i]) candidates.push(byStrat[k][i]);
+    for (let i = 0; buyKeys.some((k) => byStrat[k][i]); i++) for (const k of buyKeys) if (byStrat[k][i]) candidates.push(byStrat[k][i]);
     this.save();
 
     const pass = { RISK: 0, SAFETY: 0, COST: 0, CHIEF: 0, LP_reject: 0 }; const before = s.closedTrades.length + s.openTrades.length;
@@ -730,6 +761,7 @@ class Desk {
       await this.chiefConsider(c);
     }
     this.scanPass = null;
+    if (!on('fresh') && byStrat.fresh.length) await this.auditPausedFresh(byStrat.fresh, now);
     const td = S.testDay(s.test, now);
     s.lastScan = { at: new Date(now).toISOString(), signals: sig, universe: univ, stages: stageCount, considered: Math.min(candidates.length, maxC), skippedKnownFail: skipped,
       passing: Object.fromEntries(Object.entries(byStrat).map(([k, list]) => [k, list.filter((c) => c.strategy === k).map((c) => (s.market[c.mint] && s.market[c.mint].symbol) || c.mint.slice(0, 6))])) };
@@ -1343,6 +1375,55 @@ class Desk {
       this.say('TUNER', `Tuner error handled: ${e.message}`, null, 'error');
     } finally {
       this.running.tuner = false;
+    }
+  }
+
+  // While FRESH buying is paused: still fetch RugCheck for coins that passed the entry rules and
+  // log the would-veto / fake-volume audit lines (no buy, no Jupiter cost quotes).
+  async auditPausedFresh(candidates, now = Date.now()) {
+    const s = this.state;
+    const maxC = CONFIG.schedule.maxCandidatesPerScan || 8;
+    const gapMin = (CONFIG.strategies.fresh && CONFIG.strategies.fresh.auditWhilePausedMin) || 15;
+    let n = 0;
+    for (const c of candidates || []) {
+      if (n >= maxC) break;
+      const prev = (s.freshAudit || []).find((e) => e.mint === c.mint);
+      if (prev && prev.at && Number.isFinite(Date.parse(prev.at)) && now - Date.parse(prev.at) < gapMin * MIN) continue;
+      await this.logFreshAuditOnly(c);
+      n++;
+    }
+  }
+
+  async logFreshAuditOnly(c) {
+    const s = this.state; const m = s.market[c.mint] || {}; const sym = m.symbol || c.symbol || c.mint.slice(0, 6);
+    try {
+      const cached = s.rugcheckCache[c.mint];
+      let report = null;
+      if (cached && Date.now() - cached.at < CONFIG.safety.cacheMinutes * MIN) report = cached.report;
+      else {
+        const res = await fetchJson(CONFIG.safety.rugcheckUrl.replace('{mint}', c.mint));
+        if (res.ok && res.data) {
+          report = R.slimRugcheckReport(res.data, CONFIG.safety);
+          report.source = 'rugcheck';
+          s.rugcheckCache[c.mint] = { at: Date.now(), report };
+        } else {
+          const fb = await fetchSafetyFromRpc(c.mint, fetchJson, CONFIG.safety);
+          if (fb.ok && fb.report) {
+            report = fb.report;
+            s.rugcheckCache[c.mint] = { at: Date.now(), report };
+          }
+        }
+      }
+      const audit = R.extractFreshAudit(report, m, { mint: c.mint, symbol: sym, at: new Date().toISOString(), source: (report && report.source) || (report ? 'rugcheck' : 'none'), pool: m.pairAddress || null, paused: true });
+      this.recordFreshAudit(audit);
+      const vc = (CONFIG.strategies.fresh && CONFIG.strategies.fresh.rugcheckVetoes) || {};
+      const fv = audit.fakeVolume || {};
+      const ser = audit.serialCreator || {};
+      const line = `FRESH audit ${sym}: insiders=${audit.graphInsidersDetected} nets=${audit.insiderNetworks.count}${audit.insiderNetworks.sizes.length ? ' [' + audit.insiderNetworks.sizes.join(',') + ']' : ''} risks=${audit.risks.length ? audit.risks.map((r) => (r.name || '?') + ':' + (r.level || '?')).join(',') : 'none'} creator=${audit.creator ? audit.creator.slice(0, 8) + '…' : 'n/a'} hold=${audit.creatorHoldPct == null ? 'n/a' : audit.creatorHoldPct + '%'} mutable=${audit.mutableMetadata} fakeVol=${fv.txnsPerBuyer != null ? fv.txnsPerBuyer + ' tx/buyer' : (fv.hint ? 'no unique buyers' : 'n/a')} serial=${ser.launches == null ? 'n/a' : ser.launches + ' launches' + (ser.recent7d != null ? ' (' + ser.recent7d + ' in 7d)' : '')}. ${audit.wouldVetoText}${audit.wouldNote && audit.wouldNote.length ? '; ' + audit.wouldNote.join('; ') : ''} (buying paused)`;
+      this.say('SAFETY', line, { audit, wouldVeto: audit.wouldVeto, wouldNote: audit.wouldNote, enforce: Boolean(vc.enforce), enforceAfter: vc.enforceAfter || null, active: R.freshRugVetoesActive(CONFIG.strategies.fresh), paused: true }, 'info');
+      this.save();
+    } catch (e) {
+      this.say('SAFETY', `FRESH audit ${sym} failed safely while paused: ${e.message}`, { mint: c.mint }, 'error');
     }
   }
 

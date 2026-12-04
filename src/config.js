@@ -16,7 +16,7 @@ const CONFIG = {
   },
 
   schedule: {
-    discoveryEveryMs: 15 * 60 * 1000, // Scout: DexScreener lists + search, plus one GeckoTerminal 24h trending page
+    discoveryEveryMs: 15 * 60 * 1000, // Scout: DexScreener token-profiles, boosts and search only (no GeckoTerminal)
     marketEveryMs: 60 * 1000,         // Market Data: DexScreener snapshot + 1-min price sample
     markEveryMs: 10 * 1000,           // Exit Monitor tick. Trades at/above +2.5% (or with the profit lock armed) are quoted every tick; others every markSlowEveryMs
     markSlowEveryMs: 15 * 1000,       // default sell-quote gap for trades not yet in the fast band
@@ -24,7 +24,7 @@ const CONFIG = {
     reviewCheckEveryMs: 60 * 1000,    // how often we check whether the UTC day rolled over
     tunerEveryMs: 60 * 60 * 1000,     // TUNER: review entry knobs once an hour
     maxCandidatesPerScan: 8,          // CHIEF looks at most at 8 candidates per scan (signals are still all counted)
-    freshDiscoveryEveryMs: 4 * 60 * 1000 // FRESH scout: 1 GeckoTerminal call per run (every 4 min; was 2, to leave room after GT 429s)
+    freshDiscoveryEveryMs: 4 * 60 * 1000 // FRESH scout: DexScreener profiles, boosts and a short search, every 4 min
   },
 
   http: {
@@ -43,16 +43,18 @@ const CONFIG = {
   },
 
   discovery: {
-    // GeckoTerminal is kept only for 24h trending (this URL), fresh 5-min trending pages, and hourly 24h-range candles.
-    trendingUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=24h',
-    poolsUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/pools?page={page}&sort=h24_volume_usd_desc',
-    poolsPages: 0, // volume pages retired: they were a main source of GT 429s; discovery lists now come from DexScreener
+    // Coin discovery is DexScreener only (token-profiles, token-boosts, search). GeckoTerminal trending and
+    // volume pages are not called. GT hourly candles remain in strategies.range.rangeUrl as a non-blocking
+    // fallback, and are not fetched while RANGE is paused.
+    poolsPages: 0,
     maxWatchlist: 300,
-    // DexScreener discovery (pair/token group 300/min; profile/boost group 60/min — a few calls per 15-min run is fine)
+    // DexScreener: pair/token/search group 300/min; profile/boost group 60/min. A few calls per 15-min run
+    // plus a 4-min fresh scout stay well under both caps (hostGap 350 ms is a floor, not a target).
     dexscreenerSearchUrl: 'https://api.dexscreener.com/latest/dex/search?q={q}',
     dexscreenerSearch: ['SOL'],
     dexscreenerLists: [
       { url: 'https://api.dexscreener.com/token-profiles/latest/v1', source: 'ds-profiles' },
+      { url: 'https://api.dexscreener.com/token-profiles/recent-updates/v1', source: 'ds-profiles-recent' },
       { url: 'https://api.dexscreener.com/token-boosts/latest/v1', source: 'ds-boosts' },
       { url: 'https://api.dexscreener.com/token-boosts/top/v1', source: 'ds-boosts-top' }
     ],
@@ -336,8 +338,9 @@ const CONFIG = {
       minLiquidityUsd: 1000000,
       bottomZonePct: 20,          // price in the bottom 20% of the 24h high-low range
       minRangeWidthPct: 3,        // (high-low)/low >= 3%, so the middle of the range is worth more than the costs
-      // 24h high/low: GeckoTerminal hourly candles (24 x 1h, SOL-priced) + own samples + current price,
-      // refreshed every 45 min per coin, at most 1 GT call per market tick.
+      // 24h high/low: own 1-min samples (hourly buckets) + current price. DexScreener has no OHLCV candles.
+      // GeckoTerminal hourly candles are a non-blocking fallback only (skipped while RANGE is paused, and
+      // skipped when GT is backing off). Discovery no longer calls GT.
       rangeUrl: 'https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/hour?aggregate=1&limit=24&currency=token&token={mint}',
       rangeRefreshMin: 45,
       rangeFetchPerTick: 1,
@@ -363,14 +366,16 @@ const CONFIG = {
       minLiquidityUsd: 30000,
       minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
       minBuySellRatio: 1.4,       // buys / sells since creation
-      // One GT call per fresh-scout run (every 4 min), rotating through 5-min trending pages 1-4 (cycle 2: the duplicate
-      // page 1 and new_pools were dropped – new_pools only shows ~1 min of tiny bonding curves).
-      freshUrls: [
-        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',
-        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2&duration=5m',
-        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=3&duration=5m',
-        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=4&duration=5m'
+      // DexScreener lists + a short search, every 4 min. Same watch filters as before (age <= maxPoolAgeMin,
+      // reserve >= minReserveToWatchUsd, pump.fun graduate + canonical pool). Buy rules are unchanged.
+      // Scout still runs while FRESH is paused so /api/fresh-audit would-veto lines keep being logged.
+      freshDsLists: [
+        { url: 'https://api.dexscreener.com/token-profiles/latest/v1', source: 'ds-profiles' },
+        { url: 'https://api.dexscreener.com/token-profiles/recent-updates/v1', source: 'ds-profiles-recent' },
+        { url: 'https://api.dexscreener.com/token-boosts/latest/v1', source: 'ds-boosts' },
+        { url: 'https://api.dexscreener.com/token-boosts/top/v1', source: 'ds-boosts-top' }
       ],
+      freshSearch: ['pump'],
       // Cycle 2: FRESH trades only the canonical PumpSwap pool of a pump.fun graduate (mint ends in "pump").
       // Pool = PDA(["pool", u16 0, creator, mint, WSOL], PumpSwap) with creator = PDA(["pool-authority", mint], pump.fun).
       // At discovery it is checked on-chain: owned by PumpSwap, base = the mint, quote = WSOL, lp_supply >= minPoolLpSupplyRaw
@@ -385,7 +390,8 @@ const CONFIG = {
         maxResolvesPerRun: 8,      // each = 2 public-RPC calls (pool account + LP mint supply)
         failCacheMin: 20           // a mint that is not a verified graduate is not re-checked for 20 min
       },
-      minReserveToWatchUsd: 15000, // GT reserve needed to put a new pool on the fresh watch list
+      minReserveToWatchUsd: 15000, // DexScreener liquidity.usd needed to put a new pool on the fresh watch list
+      auditWhilePausedMin: 15,     // while paused, re-log a coin's would-veto / fake-volume audit at most this often
       maxFreshWatch: 60,
       // Safety is the desk's strict rule: mint AND freeze authority revoked, top-10 holders <= 35%
       // (RugCheck, then Solana RPC fallback). If safety cannot be verified: skip.

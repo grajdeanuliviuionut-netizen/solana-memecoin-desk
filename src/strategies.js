@@ -308,7 +308,27 @@ function quoteOnlyVia(quote, pool) {
   return Boolean(plan && plan.length && plan.every((r) => r && r.swapInfo && r.swapInfo.ammKey === pool));
 }
 
-// GT pool -> the non-SOL mint it trades (base or quote), or null
+// DexScreener pair -> the non-SOL mint it trades (base or quote), or null if too old / too thin / not a SOL pair.
+function freshMintFromDsPair(pair, now, cfg, solMint) {
+  if (!pair || (pair.chainId && pair.chainId !== 'solana')) return null;
+  if (!pair.baseToken || !pair.quoteToken) return null;
+  const base = pair.baseToken.address;
+  const quote = pair.quoteToken.address;
+  let mint = null; let symbol = '';
+  if (base && quote === solMint) { mint = base; symbol = pair.baseToken.symbol || ''; }
+  else if (quote && base === solMint) { mint = quote; symbol = pair.quoteToken.symbol || ''; }
+  if (!mint) return null;
+  const created = Number(pair.pairCreatedAt);
+  if (!isNum(created)) return null;
+  const ageMin = (now - created) / MIN;
+  if (ageMin < 0 || ageMin > cfg.maxPoolAgeMin) return null;
+  const reserve = Number(pair.liquidity && pair.liquidity.usd);
+  if (!(reserve >= cfg.minReserveToWatchUsd)) return null;
+  return { mint, dsPool: pair.pairAddress || null, dex: pair.dexId || null, symbol: String(symbol || '').trim(),
+    dsPoolCreatedAt: created, dsReserveUsd: Number.isFinite(reserve) ? reserve : 0 };
+}
+
+// GT pool -> the non-SOL mint it trades (base or quote), or null (kept for tests; production scout no longer calls GT)
 function freshMintFromGtPool(pool, now, cfg, solMint) {
   const a = pool && pool.attributes; if (!a) return null;
   const id = (side) => { const d = pool.relationships && pool.relationships[side] && pool.relationships[side].data; return d && d.id && d.id.startsWith('solana_') ? d.id.slice(7) : null; };
@@ -359,7 +379,7 @@ function checkLpLock(info, cfg) {
 }
 
 module.exports = {
-  findPda, canonicalPumpSwapPool, quoteOnlyVia, freshMintFromGtPool,
+  findPda, canonicalPumpSwapPool, quoteOnlyVia, freshMintFromDsPair, freshMintFromGtPool,
   encodeBase58, lpFromRugcheck, parsePumpSwapPool, burnedPct, checkLpLock,
   TEST_STRATEGIES, strategyOf, biggestDrop, checkFlush, rangeFromCandles, lastTwoCandles, candleTurnsUp, checkRange,
   checkFresh, freshFromGtPool, tradePnl, restLegPct, splitRaw, decideExitFlush, decideExitRange, decideExitFresh,
