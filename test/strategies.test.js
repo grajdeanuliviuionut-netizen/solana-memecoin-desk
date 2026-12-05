@@ -15,10 +15,11 @@ const { CONFIG } = require('../src/config');
 // earlier numbers (stubbed quotes for a 0.1 SOL buy), so pin those here; the live values are checked
 // separately in 'live config (2 Dec 2026)'.
 const LIVE_CFG = {
-  pullback: CONFIG.strategies.pullback.sizeSol, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
+  pullback: CONFIG.strategies.pullback.sizeSol, pullbackEnabled: CONFIG.strategies.pullback.enabled, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
   maxSolInTrades: CONFIG.risk.maxSolInTrades, dailyLossLimitSol: CONFIG.risk.dailyLossLimitSol, reviewBalanceSol: CONFIG.risk.reviewBalanceSol
 };
 CONFIG.strategies.pullback.sizeSol = 0.1; CONFIG.strategies.flush.sizeSol = 0.1; CONFIG.strategies.fresh.sizeSol = 0.025;
+CONFIG.strategies.pullback.enabled = true; // paused live since 5 Dec 2026; these tests exercise its rules
 CONFIG.risk.maxSolInTrades = 0.3; CONFIG.risk.dailyLossLimitSol = -0.2; CONFIG.risk.reviewBalanceSol = 1.5;
 const S = require('../src/strategies');
 const http = require('../src/http');
@@ -917,7 +918,7 @@ test('FRESH audit: RugCheck fields are logged; vetoes (including serial creator)
   const serialOnly = (mint, base) => Object.assign({}, base, {
     creator: 'Creator22222222222222222222222222222222222',
     graphInsidersDetected: 0, insiderNetworks: [], risks: [], tokenMeta: { mutable: false },
-    creatorTokens: Array.from({ length: 13 }, (_, i) => ({ mint: 'Old' + i, createdAt: '2026-11-28T00:00:00Z' }))
+    creatorTokens: Array.from({ length: 13 }, (_, i) => ({ mint: 'Old' + i, createdAt: new Date(Date.now() - 2 * 864e5).toISOString() })) // relative, so the 7-day window never ages out
   });
   const pegeLike = R.extractFreshAudit(serialOnly('P', {}), { buys1h: 200, sells1h: 50, buyers1h: 80 });
   assert.ok(pegeLike.wouldVeto.some((x) => /serial creator 13 launches in 7d/.test(x)));

@@ -14,10 +14,11 @@ const { CONFIG } = require('../src/config');
 // earlier numbers (stubbed quotes for a 0.1 SOL buy), so pin those here; the live values are checked
 // separately in 'live config (2 Dec 2026)'.
 const LIVE_CFG = {
-  pullback: CONFIG.strategies.pullback.sizeSol, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
+  pullback: CONFIG.strategies.pullback.sizeSol, pullbackEnabled: CONFIG.strategies.pullback.enabled, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
   maxSolInTrades: CONFIG.risk.maxSolInTrades, dailyLossLimitSol: CONFIG.risk.dailyLossLimitSol, reviewBalanceSol: CONFIG.risk.reviewBalanceSol
 };
 CONFIG.strategies.pullback.sizeSol = 0.1; CONFIG.strategies.flush.sizeSol = 0.1; CONFIG.strategies.fresh.sizeSol = 0.025;
+CONFIG.strategies.pullback.enabled = true; // paused live since 5 Dec 2026; these tests exercise its rules
 CONFIG.risk.maxSolInTrades = 0.3; CONFIG.risk.dailyLossLimitSol = -0.2; CONFIG.risk.reviewBalanceSol = 1.5;
 const R = require('../src/rules');
 const { computeStats, tradesToCsv, performanceReview } = require('../src/stats');
@@ -814,6 +815,6 @@ test('liquid coins stay on the watch list while they are still priced (not dropp
 
 
 test('live config (2 Dec 2026): bigger paper sizes and limits set by the owner', () => {
-  assert.deepEqual(LIVE_CFG, { pullback: 0.25, flush: 0.25, fresh: 0.05, maxSolInTrades: 0.75, dailyLossLimitSol: -0.5, reviewBalanceSol: 1.0 });
+  assert.deepEqual(LIVE_CFG, { pullback: 0.25, pullbackEnabled: false, flush: 0.25, fresh: 0.05, maxSolInTrades: 0.75, dailyLossLimitSol: -0.5, reviewBalanceSol: 1.0 });
   assert.equal(CONFIG.risk.maxOpenTrades, 3);
 });

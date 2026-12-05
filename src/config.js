@@ -307,7 +307,10 @@ const CONFIG = {
 
   strategies: {
     pullback: {                   // rules live in CONFIG.entry; exits in CONFIG.exits
-      enabled: true, sizeSol: 0.25, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3 // owner 2026-12-02: 0.1 -> 0.25 SOL
+      // Paused 5 Dec 2026 (Lucy): 11 test trades, -0.64% avg after costs, -0.0163 SOL; 6 of 11 lost and 4 of those
+      // were BOUNCE_FAILED (barely bounced at 30 min). At 0.25 SOL: 4 trades, 3 losses in a row, -0.0154 SOL.
+      // Open trades still exit under the usual rules. Set enabled:true to turn it back on. Code is kept.
+      enabled: false, sizeSol: 0.25, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3 // owner 2026-12-02: 0.1 -> 0.25 SOL
     },
     flush: {
       enabled: true, sizeSol: 0.25, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // owner 2026-12-02: 0.1 -> 0.25 SOL
