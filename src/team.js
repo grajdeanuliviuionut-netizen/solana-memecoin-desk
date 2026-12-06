@@ -326,7 +326,7 @@ class Desk {
         if (chain && chain !== 'solana') return;
         const mint = row.tokenAddress || row.address || (row.token && (row.token.address || row.token.tokenAddress));
         if (!mint || s.freshWatch[mint] || byMint[mint] || skipMints.has(mint) || heldByWatchlist(mint)) return;
-        if (cc && cc.enabled && !mint.endsWith(cc.mintSuffix)) return; // only pump.fun graduates are traded; saves resolve calls
+        if (cc && cc.enabled && !cc.allowOtherPumpSwapPools && !mint.endsWith(cc.mintSuffix)) return; // only pump.fun graduates are traded; saves resolve calls
         const symbol = row.symbol || (row.token && row.token.symbol) || '';
         if (symbol && skipRe.test(symbol)) return;
         pendingMints.push({ mint, symbol, source });
@@ -385,19 +385,20 @@ class Desk {
       }
       for (const g of Object.values(byMint)) {
         if (cc && cc.enabled) {
-          if (!g.mint.endsWith(cc.mintSuffix)) { notPump++; continue; }
+          if (!g.mint.endsWith(cc.mintSuffix) && !(cc.allowOtherPumpSwapPools && g.dex === 'pumpswap' && g.dsPool)) { notPump++; continue; }
           const neg = (s.freshResolve || (s.freshResolve = {}))[g.mint];
           if (neg && now - neg.at < cc.failCacheMin * MIN) continue;
           if (resolves >= cc.maxResolvesPerRun) break;
           resolves++;
-          const r = await this.resolveCanonicalPool(g.mint, now);
+          const r = await this.resolveCanonicalPool(g.mint, now, { dex: g.dex, pool: g.dsPool });
           if (!r.ok) { s.freshResolve[g.mint] = { at: now, reason: r.reason }; notGraduate++; continue; }
           if (s.watchlist[g.mint] && !s.openTrades.some((t) => t.mint === g.mint)) { delete s.watchlist[g.mint]; demoted++; }
           s.freshWatch[g.mint] = { mint: g.mint, quote: SOL_MINT, pool: r.pool, pinned: true, symbol: g.symbol,
             poolCreatedAt: g.dsPool === r.pool ? g.dsPoolCreatedAt : g.dsPoolCreatedAt,
             ageFromCanonical: g.dsPool === r.pool,
             reserveUsd: g.dsPool === r.pool ? g.dsReserveUsd : g.dsReserveUsd,
-            listedVia: g.dsPool === r.pool ? 'canonical' : `${g.dex || g.listedVia || 'other'} side pool`,
+            kind: r.kind || 'canonical',
+            listedVia: g.dsPool === r.pool ? (r.kind === 'other' ? 'pumpswap pool (non-pump mint)' : 'canonical') : `${g.dex || g.listedVia || 'other'} side pool`,
             lpBurnedPct: r.burnedPct, firstSeen: now };
           added++;
           continue;
@@ -424,9 +425,13 @@ class Desk {
 
   // Canonical PumpSwap pool of a pump.fun graduate, verified on-chain: owner PumpSwap, base = mint, quote = WSOL,
   // lp_supply >= minPoolLpSupplyRaw and >= minLockedOrBurnedPct of the LP burned. Seeds the LP-check cache.
-  async resolveCanonicalPool(mint, now = Date.now()) {
+  // hint = { dex, pool } from the discovery row. A mint that does not end in "pump" has no canonical pump.fun pool; if the row
+  // says the pool is a PumpSwap pool and cc.allowOtherPumpSwapPools is on, THAT pool is verified the same way on-chain
+  // (owner = PumpSwap, base = mint, quote = WSOL, >= 90% of the LP burned) and pinned (kind 'other').
+  async resolveCanonicalPool(mint, now = Date.now(), hint = null) {
     const fc = CONFIG.strategies.fresh; const lc = fc.lpCheck; const cc = fc.canonicalPool;
-    const c = S.canonicalPumpSwapPool(mint, cc, lc, SOL_MINT);
+    let c = S.canonicalPumpSwapPool(mint, cc, lc, SOL_MINT); let kind = 'canonical';
+    if (!c && cc.allowOtherPumpSwapPools && hint && hint.dex === 'pumpswap' && hint.pool) { c = { pool: hint.pool }; kind = 'other'; }
     if (!c) return { ok: false, reason: 'not a pump.fun mint' };
     const acc = await rpcCall(fetchJson, 'getAccountInfo', [c.pool, { encoding: 'base64', commitment: 'confirmed' }]);
     if (!acc.ok) return { ok: false, reason: `RPC: ${acc.error}` };
@@ -441,8 +446,8 @@ class Desk {
     const burned = S.burnedPct(pp.lpSupply, sup.result.value.amount);
     if (!(burned >= lc.minLockedOrBurnedPct)) return { ok: false, reason: `canonical pool only ${R.r2(burned)}% LP burned` };
     const s = this.state; s.lpCache = s.lpCache || {};
-    s.lpCache[c.pool] = { at: now, info: { lockedPct: burned, source: 'solana-rpc (LP burned)', poolType: 'PumpSwap canonical (pump.fun graduate)' } };
-    return { ok: true, pool: c.pool, burnedPct: R.r2(burned) };
+    s.lpCache[c.pool] = { at: now, info: { lockedPct: burned, source: 'solana-rpc (LP burned)', poolType: kind === 'canonical' ? 'PumpSwap canonical (pump.fun graduate)' : 'PumpSwap pool (non-pump mint, LP burned, verified on-chain)' } };
+    return { ok: true, pool: c.pool, burnedPct: R.r2(burned), kind };
   }
 
   pinnedPool(mint) {
@@ -849,7 +854,7 @@ class Desk {
       this.agent('CHIEF', { status: 'working', lastRunAt: new Date().toISOString() });
       const strat = c.strategy || 'pullback';
       const sc = this.stratCfg(strat);
-      const size = this.sizeFor(strat, m); c.sizeSol = size; // tiered by liquidity where the strategy declares sizeTiers
+      const size = this.sizeFor(strat, m, c.mint); c.sizeSol = size; // tiered by liquidity where the strategy declares sizeTiers
       if (sc && sc.enabled === false) {
         const rec = { ts: new Date().toISOString(), mint: c.mint, symbol: sym, strategy: strat, decision: 'veto', reason: `${strat} is switched off (open trades still exit normally)`, reports: [] };
         s.decisions.push(rec); if (s.decisions.length > 100) s.decisions.splice(0, s.decisions.length - 100);
@@ -1172,9 +1177,11 @@ class Desk {
   }
 
   // Trade size for a candidate: the strategy's sizeSol, or a smaller tier when liquidity is below a tier's limit.
-  sizeFor(strat, m) {
+  sizeFor(strat, m, mint = null) {
     const sc = this.stratCfg(strat) || {};
     let size = sc.sizeSol || CONFIG.paper.tradeSizeSol;
+    const fw = mint && strat === 'fresh' ? this.state.freshWatch[mint] : null;
+    if (fw && fw.kind === 'other' && Number.isFinite(sc.otherPoolSizeSol) && sc.otherPoolSizeSol < size) size = sc.otherPoolSizeSol;
     const liq = m ? Number(m.liquidityUsd) : NaN;
     for (const t of sc.sizeTiers || []) if (Number.isFinite(liq) && liq < t.ltLiquidityUsd && t.sizeSol < size) size = t.sizeSol;
     return size;
@@ -1184,7 +1191,7 @@ class Desk {
   paperBuy(c, m, buyQuote, sellOutLamports, reports, decision, aiNote, safety, cost, reQuote) {
     const s = this.state; const now = Date.now();
     const strat = c.strategy || 'pullback';
-    const size = c.sizeSol || this.sizeFor(strat, m); const fee = CONFIG.paper.networkFeeSolPerSwap;
+    const size = c.sizeSol || this.sizeFor(strat, m, c.mint); const fee = CONFIG.paper.networkFeeSolPerSwap;
     const initialSellSol = sellOutLamports / 1e9;
     const sig = (c.signal && c.signal.numbers) || {};
     const pnl = R.afterCostPnl(initialSellSol, size, fee);

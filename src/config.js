@@ -424,6 +424,7 @@ const CONFIG = {
       minLiquidityUsd: 50000,
       // liquidity below `ltLiquidityUsd` uses that tier's size (the shield's own liquidity floor is overridden to the same $50k)
       sizeTiers: [{ ltLiquidityUsd: 80000, sizeSol: 0.02 }],
+      otherPoolSizeSol: 0.02,      // non-"pump" mints (verified PumpSwap pool, LP burned) trade at this size
       shieldMinLiquidityUsd: 50000,
       minTxns: 225,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
       minBuySellRatio: 1.5,       // buys / sells since creation
@@ -455,6 +456,12 @@ const CONFIG = {
       canonicalPool: {
         enabled: true,
         mintSuffix: 'pump',
+        // 6 Dec 2026 (t43u): 15 of the 26 young PumpSwap pools in one GT 5-min trending snapshot had a mint that does not end in
+        // "pump" (MONA, QRL, GAYTES, ACR ...), so the canonical-pool rule alone dropped most of the feed. Such a pool is now accepted
+        // if the discovery row says it is a PumpSwap pool AND the pool account is verified on-chain (owner PumpSwap, base = mint,
+        // quote = WSOL, >= 90% LP burned); it is pinned like a canonical pool and traded at otherPoolSizeSol. All other FRESH
+        // checks (RugCheck, holders, shield, sell route) are unchanged.
+        allowOtherPumpSwapPools: true,
         pumpProgram: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',
         jupiterDexes: 'Pump.fun Amm',
         dexscreenerPairsUrl: 'https://api.dexscreener.com/latest/dex/pairs/solana/{pairs}',

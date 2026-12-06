@@ -863,7 +863,8 @@ test('FRESH cycle 2: DexScreener discovery adds only verified canonical graduate
     assert.deepEqual(Object.keys(st.freshWatch), [MINT]);                       // hand-made non-pump coin skipped
     assert.equal(st.freshWatch[MINT].pool, POOL); assert.equal(st.freshWatch[MINT].pinned, true);
     assert.equal(st.freshWatch[MINT].listedVia, 'meteora side pool');
-    assert.equal(st.freshScout.notPump, 1);
+    assert.equal(st.freshScout.notPump, 0);                                      // 6 Dec 2026: non-pump mints are now tried (verified on-chain) ...
+    assert.equal(st.freshScout.notGraduate, 1);                                  // ... and the hand-made pool has no PumpSwap account -> rejected
     assert.equal(st.lpCache[POOL].info.lockedPct, 100);
     desk.scanForEntries = async () => {}; desk.backfillHistory = async () => {}; desk.fetchRanges = async () => 0;
     await desk.runMarket();

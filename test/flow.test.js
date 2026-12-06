@@ -185,3 +185,47 @@ test('FRESH scout: every mint-only profile row is resolved (batches of 30, not t
     assert.ok(Object.keys(st.watchlist).length >= before - 1);
   } finally { globalThis.fetch = real; http._resetForTests(); }
 });
+
+test('FRESH: a non-"pump" mint is accepted only if its PumpSwap pool is verified on-chain with the LP burned; it trades at otherPoolSizeSol and is pinned', async () => {
+  const fc = CONFIG.strategies.fresh; const now = Date.now();
+  assert.equal(fc.canonicalPool.allowOtherPumpSwapPools, true);
+  const NMINT = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263'; const NPOOL = '8GhU9seoX3SkwthDMDz9gLnR8tasbsZjfYcMfXZtyUyL';
+  const mkAcct = () => { const d = Buffer.alloc(301); Buffer.from(decodeBase58(NMINT)).copy(d, 43); Buffer.from(decodeBase58(SOL_MINT)).copy(d, 75); d.fill(7, 107, 139); d.writeBigUInt64LE(4193388282604n, 203); return d.toString('base64'); };
+  let lpSupplyLeft = '0'; // LP supply still outstanding (0 = all burned)
+  const pairs = [{ chainId: 'solana', pairAddress: NPOOL, dexId: 'pumpswap', pairCreatedAt: now - 30 * MIN, liquidity: { usd: 90000 }, baseToken: { address: NMINT, symbol: 'OTH' }, quoteToken: { address: SOL_MINT, symbol: 'SOL' } }];
+  const f = async (url, init) => {
+    const u = String(url);
+    if (u.includes('geckoterminal')) return { status: 599, ok: false, json: async () => ({}) };
+    if (u.includes('token-profiles') || u.includes('token-boosts') || u.includes('latest/dex/search')) return ok(u.includes('search') ? { pairs: pairs } : pairs);
+    if (u.includes('mainnet-beta')) {
+      const b = JSON.parse(init.body);
+      if (b.method === 'getAccountInfo') return ok({ jsonrpc: '2.0', id: 1, result: b.params[0] === NPOOL ? { value: { owner: fc.lpCheck.pumpSwapProgram, data: [mkAcct(), 'base64'] } } : { value: null } });
+      if (b.method === 'getTokenSupply') return ok({ jsonrpc: '2.0', id: 1, result: { value: { amount: lpSupplyLeft, decimals: 6 } } });
+      return ok({ jsonrpc: '2.0', id: 1, result: null });
+    }
+    return { status: 404, ok: false, json: async () => ({}) };
+  };
+  const { Desk } = require('../src/team');
+  const real = globalThis.fetch; globalThis.fetch = f;
+  try {
+    // LP NOT burned (all 4193388282604 units still outstanding) -> rejected
+    http._resetForTests(); lpSupplyLeft = '4193388282604';
+    const a = store.freshState(); const da = new Desk(a);
+    await da.runFreshDiscovery(now);
+    assert.deepEqual(Object.keys(a.freshWatch), []); assert.equal(a.freshScout.notGraduate, 1);
+    // LP burned -> accepted as kind "other", pinned, sized 0.02
+    http._resetForTests(); lpSupplyLeft = '0';
+    const b = store.freshState(); const db = new Desk(b);
+    await db.runFreshDiscovery(now);
+    assert.deepEqual(Object.keys(b.freshWatch), [NMINT]);
+    assert.equal(b.freshWatch[NMINT].kind, 'other'); assert.equal(b.freshWatch[NMINT].pool, NPOOL); assert.equal(b.freshWatch[NMINT].pinned, true);
+    assert.equal(db.sizeFor('fresh', { liquidityUsd: 200000 }, NMINT), 0.02);
+    assert.equal(db.sizeFor('fresh', { liquidityUsd: 200000 }, 'SomeOtherMint'), 0.05);
+    // a pool the row does not call PumpSwap is never tried for a non-pump mint
+    pairs[0] = Object.assign({}, pairs[0], { dexId: 'meteora' });
+    http._resetForTests();
+    const c = store.freshState(); const dc = new Desk(c);
+    await dc.runFreshDiscovery(now);
+    assert.deepEqual(Object.keys(c.freshWatch), []); assert.equal(c.freshScout.notPump, 1);
+  } finally { globalThis.fetch = real; http._resetForTests(); }
+});
