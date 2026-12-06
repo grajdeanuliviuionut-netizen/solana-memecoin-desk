@@ -22,10 +22,10 @@ const ROSTER = {
   MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
   TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
   BOUNCE:      { title: 'Setup Detector', job: 'Runs the four test strategies on every coin: pullback (4-16% pullback with a bounce), flush rebound, big-coin range and fresh pools. Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
-  RISK:        { title: 'Risk Manager', job: 'Coin hygiene (6 h re-trade, 3 d after stop loss) and SHARED account limits (max 3 open, 0.3 SOL in trades, -0.2 SOL daily stop, REVIEW NEEDED below 1.5 SOL) plus each strategy\'s own 3-loss / 3-h pause.' },
-  SAFETY:      { title: 'Safety Officer', job: 'RugCheck first (mint & freeze revoked, not rugged, top-10 holders without pools <= 35%). If RugCheck fails, the same facts are read from Solana public RPC, skipping off-curve (PDA) owners. If both fail, veto.' },
-  COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for the strategy\'s size (0.1 SOL, fresh 0.05) then sell quote for those tokens; vetoes if the round trip costs more than the strategy\'s cap (0.8%, range 0.5%).' },
-  EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks every open trade every 15 s with a fresh Jupiter sell quote, applies after-cost exits, books paper sells.' },
+  RISK:        { title: 'Risk Manager', job: 'Coin hygiene (6 h re-trade, 3 d after stop loss, mint/ticker rug bans) and SHARED account limits (max 3 open, max SOL in trades, daily stop, REVIEW NEEDED below the review balance) plus each strategy\'s own 3-loss / 3-h pause.' },
+  SAFETY:      { title: 'Safety Officer', job: 'RugCheck first (mint & freeze revoked, not rugged, top-10 holders without pools <= 35%). If RugCheck fails, the same facts are read from Solana public RPC, skipping off-curve (PDA) owners. Then the universal rug shield: single non-pool holder cap, falling liquidity, h1/h6 collapse, min age and liquidity. If both fail, veto.' },
+  COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for the strategy\'s size then a sell quote for those tokens, right before the paper buy; vetoes if the round trip exceeds the strategy cap or if price impact is above the shield limit.' },
+  EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks open trades (15 s default, 10 s once a trade is at or past +2.5%), applies after-cost exits including an emergency sell if liquidity drops sharply, books paper sells.' },
   PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG itself.' },
   TUNER:       { title: 'Tuner', job: 'Once an hour, per strategy: loosens that strategy\'s entry knobs one step if it has had no paper buy in 3 hours, or tightens one step if its last 10 closed trades average below 0% after costs. Each strategy has its own steps, floors and ceilings. Never touches risk, safety, cost caps, trade size or paper mode.' }
 };
@@ -58,6 +58,7 @@ class Desk {
       const ov = state.tuner.byStrategy[k] && state.tuner.byStrategy[k].overrides;
       if (ov && CONFIG.strategies[k]) clampSaved(CONFIG.strategies[k], ov, knobs);
     }
+    if (!state.liqHistory) state.liqHistory = {};
     this.pendingTestStart = !state.test || state.test.id !== CONFIG.test.id;
     for (const [name, info] of Object.entries(ROSTER)) {
       const prev = state.agents[name] || {};
@@ -117,12 +118,13 @@ class Desk {
   startTest(now) {
     const s = this.state;
     let legacy = 0;
-    for (const t of s.closedTrades.concat(s.openTrades)) if (!t.legacy) { t.legacy = true; t.legacyNote = 'before the 4-strategy test'; legacy++; }
+    for (const t of s.closedTrades.concat(s.openTrades)) if (!t.legacy) { t.legacy = true; t.legacyNote = 'before test ' + CONFIG.test.id; legacy++; }
     s.test = { id: CONFIG.test.id, startedAt: now, days: CONFIG.test.days, strategies: CONFIG.test.strategies.slice() };
     s.strategyRisk = {}; s.signals = {}; s.signalsHourly = [];
     s.risk.consecutiveLosses = 0; s.risk.cooldownUntil = 0; // the loss-streak pause is now per strategy
+    s.risk.dayPnlSol = 0; // a new test window gets a clean daily stop; earlier closed P&L stays in the wallet and history
     this.pendingTestStart = false;
-    this.say('CHIEF', `7-day strategy test started: ${CONFIG.test.strategies.join(', ')} side by side on ONE ${CONFIG.paper.startBalanceSol} SOL paper wallet (balance now ${R.r4(s.balanceSol)} SOL). Shared limits: max ${CONFIG.risk.maxOpenTrades} open, ${CONFIG.risk.dailyLossLimitSol} SOL daily stop, REVIEW NEEDED below ${CONFIG.risk.reviewBalanceSol} SOL. Each strategy has its own size, cost cap, exits, 3-loss / 3-h pause and TUNER limits. Momentum continuation retired. ${legacy} earlier trade(s) tagged legacy and left out of the comparison.`,
+    this.say('CHIEF', `${CONFIG.test.days}-day test ${CONFIG.test.id} started: ${CONFIG.test.strategies.join(', ')} on ONE ${CONFIG.paper.startBalanceSol} SOL paper wallet (balance now ${R.r4(s.balanceSol)} SOL). Shared limits: max ${CONFIG.risk.maxOpenTrades} open, ${CONFIG.risk.maxSolInTrades} SOL in trades, ${CONFIG.risk.dailyLossLimitSol} SOL daily stop, REVIEW NEEDED below ${CONFIG.risk.reviewBalanceSol} SOL. Earlier trades stay in history (${legacy} tagged legacy) and are left out of this window.`,
       { test: s.test, legacyTrades: legacy }, 'info');
   }
 
@@ -561,6 +563,7 @@ class Desk {
             pairCreatedAt: n(p.pairCreatedAt), updatedAt: now, stale: false
           };
           s.market[mint] = snap;
+          R.recordLiqSample(s.liqHistory, mint, now, snap.liquidityUsd, CONFIG.shield.liqKeepMs, CONFIG.shield.liqSampleGapMs);
           if (s.watchlist[mint] && snap.symbol) s.watchlist[mint].symbol = snap.symbol;
           refreshWatchlistSeen(s.watchlist, mint, snap, now, CONFIG.discovery.keepMinLiquidityUsd);
           const fw = s.freshWatch[mint];
@@ -893,13 +896,24 @@ class Desk {
             safety = { pass: false, reason: `fresh rug checks: ${verdict.reason}`, numbers: Object.assign({}, safety.numbers, { freshVetoes: verdict.reasons }) };
           }
         }
+        const sh = R.checkRugShield({
+          market: m, report, now, safetyCfg: CONFIG.safety,
+          ageDays: (c.universe && c.universe.numbers && c.universe.numbers.ageDays)
+            || (c.signal && c.signal.numbers && c.signal.numbers.ageDays) || null,
+          poolAgeMin: (c.signal && c.signal.numbers && c.signal.numbers.poolAgeMin) || null,
+          liqSamples: (s.liqHistory && s.liqHistory[c.mint]) || []
+        }, CONFIG.shield);
+        if (safety) safety.numbers = Object.assign({}, safety.numbers, { shield: sh.numbers });
+        if (!sh.pass) {
+          safety = { pass: false, reason: `rug shield: ${sh.reason}`, numbers: Object.assign({}, (safety && safety.numbers) || {}, sh.numbers) };
+        }
         this.agent('SAFETY', { status: s.agents.SAFETY.status === 'error' && !report ? 'error' : 'idle', runs: s.agents.SAFETY.runs + 1 });
         ok = add('SAFETY', safety);
         if (!safety.pass) this.rememberGateFail(c.mint, strat, safety.reason, now);
       }
 
       // COST
-      let cost = null; let buyQuote = null; let sellOutLamports = null;
+      let cost = null; let buyQuote = null; let sellQuote = null; let sellOutLamports = null;
       if (ok) {
         this.agent('COST', { status: 'working', lastRunAt: new Date().toISOString() });
         const lamports = Math.round(size * 1e9);
@@ -912,11 +926,12 @@ class Desk {
           buyQuote = b.data;
           const sq = await fetchJson(q(c.mint, SOL_MINT, b.data.outAmount));
           if (sq.ok && sq.data && sq.data.outAmount && pin && !S.quoteOnlyVia(sq.data, pin)) pinFail = 'sell quote does not route through the canonical PumpSwap pool';
-          else if (sq.ok && sq.data && sq.data.outAmount) sellOutLamports = Number(sq.data.outAmount);
+          else if (sq.ok && sq.data && sq.data.outAmount) { sellOutLamports = Number(sq.data.outAmount); sellQuote = sq.data; }
           else this.agentError('COST', `Jupiter sell quote: ${sq.error || 'no outAmount'}`);
         } else this.agentError('COST', `Jupiter buy quote: ${b.error || 'no outAmount'}`);
+        const costCfg = Object.assign({}, CONFIG.cost, { maxRoundTripPct: sc.maxRoundTripPct ?? CONFIG.cost.maxRoundTripPct, includeNetworkFeesInRoundTrip: sc.includeNetworkFeesInRoundTrip ?? CONFIG.cost.includeNetworkFeesInRoundTrip });
         cost = pinFail ? { pass: false, reason: pinFail, numbers: { pinnedPool: pin } }
-          : R.checkCost(lamports, sellOutLamports, Object.assign({}, CONFIG.cost, { maxRoundTripPct: sc.maxRoundTripPct ?? CONFIG.cost.maxRoundTripPct, includeNetworkFeesInRoundTrip: sc.includeNetworkFeesInRoundTrip ?? CONFIG.cost.includeNetworkFeesInRoundTrip }), CONFIG.paper.networkFeeSolPerSwap);
+          : R.checkSellRoute(lamports, sellOutLamports, { buy: buyQuote, sell: sellQuote }, CONFIG.shield, costCfg, CONFIG.paper.networkFeeSolPerSwap);
         this.agent('COST', { status: buyQuote && sellOutLamports ? 'idle' : 'error', runs: s.agents.COST.runs + 1 });
         ok = add('COST', cost, buyQuote ? { tokensOut: buyQuote.outAmount, priceImpactPct: buyQuote.priceImpactPct } : {});
       }
@@ -1190,8 +1205,9 @@ class Desk {
       const slowMs = CONFIG.schedule.markSlowEveryMs || 15 * 1000;
       const started = Date.now();
       for (const t of s.openTrades.slice()) {
+        const shock = R.checkEmergencyExit(t, s.market[t.mint], started, CONFIG.shield);
         // lastQuoteAt at entry is a scaled estimate, not a mark-loop quote — always quote at least once.
-        if (!this.needsFastMark(t) && t.lastMarkQuoteAt && (started - t.lastMarkQuoteAt) < slowMs - 50) continue;
+        if (!shock.exit && !this.needsFastMark(t) && t.lastMarkQuoteAt && (started - t.lastMarkQuoteAt) < slowMs - 50) continue;
         const left = t.tokensLeftRaw || t.tokensRaw; // FRESH trades hold only the rest after a partial sell
         const res = await fetchJson(this.sellQuoteUrl(t.mint, left));
         const now = Date.now();
@@ -1208,11 +1224,12 @@ class Desk {
           t.lastMarkQuoteAt = now;
           this.say('EXECUTOR', `Sell quote for ${t.symbol} failed (${t.quoteFailures}/${CONFIG.exits.maxQuoteFailures}): ${res.error || 'no outAmount'}`, null, 'error');
         }
-        const ex = this.decideExitFor(t, pnlPct, legPct, now);
+        let ex = this.decideExitFor(t, pnlPct, legPct, now);
         if (pnlPct !== null) t.peakPnlPct = Math.max(t.peakPnlPct ?? pnlPct, pnlPct);
         if (legPct !== null) t.legPeakPct = Math.max(t.legPeakPct ?? legPct, legPct);
-        if (ex.partial) await this.partialSell(t, ex, now);
-        else if (ex.exit) this.paperSell(t, ex, now);
+        if (shock.exit && !(ex && (ex.exit || ex.partial))) ex = shock;
+        if (ex && ex.partial) await this.partialSell(t, ex, now);
+        else if (ex && ex.exit) this.paperSell(t, ex, now);
       }
       s.lastMarkAt = new Date().toISOString();
       this.agent('EXECUTOR', { status: 'idle', runs: s.agents.EXECUTOR.runs + 1 });
@@ -1340,8 +1357,11 @@ class Desk {
         const mine = (t) => S.strategyOf(t) === k && !t.legacy && (!s.test || t.openedAt >= s.test.startedAt);
         const view = { openTrades: s.openTrades.filter(mine), closedTrades: s.closedTrades.filter(mine) };
         const cool = S.checkStrategyCooldown(this.stratRisk(k, now), now);
-        // judgeSince: only trades opened at/after this time may drive tightening (old trades stay in results/stats)
-        const judgeIso = (CONFIG.tuner.judgeSince || {})[k];
+        // judgeSince: only trades opened at/after this time may drive tightening (old trades stay in results/stats).
+        // 'testStart' (or a missing value) uses the current test window so a new setup is judged cleanly.
+        const rawJudge = (CONFIG.tuner.judgeSince || {})[k];
+        const testIso = s.test && s.test.startedAt ? new Date(s.test.startedAt).toISOString() : null;
+        const judgeIso = (!rawJudge || rawJudge === 'testStart') ? testIso : rawJudge;
         const judgeTs = judgeIso ? Date.parse(judgeIso) : 0;
         const tightenClosed = judgeTs ? view.closedTrades.filter((t) => t.openedAt >= judgeTs) : undefined;
         const decision = tuner.decideTuner(view, now, CONFIG.tuner, since, { paused: !cool.pass, tightenClosed });
@@ -1460,7 +1480,7 @@ class Desk {
   // Per-strategy results on the ONE shared wallet: own P&L, win rate, average after-cost result, signals, pause, TUNER.
   strategyStatus(now = Date.now()) {
     const s = this.state; const today = store.utcDay(now);
-    const names = (s.test && s.test.strategies) || CONFIG.test.strategies;
+    const names = Object.keys(CONFIG.strategies);
     const res = strategyResults(s.closedTrades, s.openTrades, s.test, names, (ts) => store.utcDay(ts) === today);
     const lim = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, 0, now);
     const hourly = s.signalsHourly || [];
