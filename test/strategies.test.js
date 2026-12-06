@@ -57,7 +57,7 @@ test('flush entry: a heavy-volume 15% dump with buyers back passes', () => {
 test('flush entry: each rule is enforced (age, liquidity, drop, heavy volume, buys/sells, 1% off the low, not already rebounded)', () => {
   const h = flushHistory(); const m = flushMarket();
   assert.match(S.checkFlush({ ...m, pairCreatedAt: NOW - 1.5 * 1440 * MIN }, h, F, NOW).reason, /age/);
-  assert.match(S.checkFlush({ ...m, liquidityUsd: 90000 }, h, F, NOW).reason, /liquidity/);
+  assert.match(S.checkFlush({ ...m, liquidityUsd: 70000 }, h, F, NOW).reason, /liquidity/);
   const flat = h.map(([t, p]) => [t, p > 0.95 ? p : 0.95]);
   assert.match(S.checkFlush({ ...m, priceNative: 0.96, h1: -4 }, flat, F, NOW).reason, /drop/);
   assert.match(S.checkFlush({ ...m, volume1h: 70000 }, h, F, NOW).reason, /hourly average/); // 1.75x < 2x
@@ -139,14 +139,14 @@ test('range exits: +3% or the range middle (whichever first), -2.5% stop, 3-h ca
 // ---------- FRESH POOLS ----------
 const freshMarket = () => ({ priceNative: 0.000001, liquidityUsd: 90000, pairCreatedAt: NOW - 20 * MIN, buys1h: 180, sells1h: 80 });
 
-test('fresh entry: 15-30 min old, >= $80k, >= 225 trades, buys/sells >= 1.5', () => {
+test('fresh entry: 15-60 min old, >= $50k, >= 225 trades, buys/sells >= 1.5', () => {
   const r = S.checkFresh(freshMarket(), FR, NOW);
   assert.equal(r.pass, true, r.reason);
   assert.equal(r.numbers.txnsSinceCreation, 260);
   const m = freshMarket();
   assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 14 * MIN }, FR, NOW).reason, /< 15/);
-  assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 31 * MIN }, FR, NOW).reason, /> 30/);
-  assert.match(S.checkFresh({ ...m, liquidityUsd: 79000 }, FR, NOW).reason, /liquidity/);
+  assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 61 * MIN }, FR, NOW).reason, /> 60/);
+  assert.match(S.checkFresh({ ...m, liquidityUsd: 49000 }, FR, NOW).reason, /liquidity/);
   assert.match(S.checkFresh({ ...m, buys1h: 140, sells1h: 80 }, FR, NOW).reason, /220 trades/);
   assert.match(S.checkFresh({ ...m, buys1h: 180, sells1h: 130 }, FR, NOW).reason, /buys\/sells/);
 });
@@ -161,7 +161,7 @@ test('fresh discovery: DexScreener pairs are parsed and filtered (age, reserve, 
   }, extra);
   const f = S.freshMintFromDsPair(pair(8, 20000), NOW, FR, SOL_MINT);
   assert.equal(f.mint, 'NewMint111'); assert.equal(f.symbol, 'NEW'); assert.equal(f.dsPool, 'DsPool1');
-  assert.equal(S.freshMintFromDsPair(pair(40, 20000), NOW, FR, SOL_MINT), null);
+  assert.equal(S.freshMintFromDsPair(pair(70, 20000), NOW, FR, SOL_MINT), null);
   assert.equal(S.freshMintFromDsPair(pair(8, 5000), NOW, FR, SOL_MINT), null);
   assert.equal(S.freshMintFromDsPair(pair(8, 20000, { chainId: 'ethereum' }), NOW, FR, SOL_MINT), null);
 });
@@ -171,7 +171,7 @@ test('fresh discovery: GeckoTerminal new pools are parsed and filtered (age, res
     relationships: { base_token: { data: { id: 'solana_NewMint111' } }, quote_token: { data: { id: 'solana_So11111111111111111111111111111111111111112' } } } });
   const f = S.freshFromGtPool(pool(3, 20000), NOW, FR);
   assert.equal(f.mint, 'NewMint111'); assert.equal(f.symbol, 'NEW'); assert.equal(f.quote, 'So11111111111111111111111111111111111111112');
-  assert.equal(S.freshFromGtPool(pool(40, 20000), NOW, FR), null);
+  assert.equal(S.freshFromGtPool(pool(70, 20000), NOW, FR), null);
   assert.equal(S.freshFromGtPool(pool(3, 5000), NOW, FR), null);
 });
 
@@ -465,13 +465,13 @@ test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, n
     assert.equal(CONFIG.strategies.flush.heavyVolumeMultiple, 2);
     assert.equal(CONFIG.strategies.flush.minBuySellRatio5m, 1.2);
     assert.equal(CONFIG.strategies.flush.minAboveLowPct, 1);
-    assert.equal(CONFIG.strategies.flush.minLiquidityUsd, 100000);
+    assert.equal(CONFIG.strategies.flush.minLiquidityUsd, 80000);
     assert.equal(CONFIG.strategies.range.bottomZonePct, 20);       // cycle 2: can't loosen past the official rules
     assert.equal(CONFIG.strategies.range.minRangeWidthPct, 3);
     assert.equal(CONFIG.strategies.range.minLiquidityUsd, 1000000);
     // FRESH is on again; knobs stay on the written floors (loosen is a no-op at the floor).
     assert.equal(CONFIG.strategies.fresh.minTxns, 225);
-    assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 80000);
+    assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 50000);
     assert.equal(CONFIG.entry.minLiquidityUsd, 80000);
     assert.equal(CONFIG.strategies.range.maxRoundTripPct, 0.5);
     assert.equal(CONFIG.strategies.fresh.sizeSol, 0.025);
@@ -491,7 +491,7 @@ test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, n
     new Desk(s3);
     assert.deepEqual([CONFIG.strategies.range.bottomZonePct, CONFIG.strategies.range.minRangeWidthPct, CONFIG.strategies.range.minLiquidityUsd], [20, 3, 1000000]);
     assert.deepEqual(s3.tuner.byStrategy.range.overrides, { bottomZonePct: 20, minRangeWidthPct: 3, minLiquidityUsd: 1000000 });
-    assert.deepEqual([CONFIG.strategies.flush.minDropPct, CONFIG.strategies.flush.heavyVolumeMultiple, CONFIG.strategies.flush.minBuySellRatio5m, CONFIG.strategies.flush.minAboveLowPct, CONFIG.strategies.flush.minLiquidityUsd], [12, 2, 1.2, 1, 100000]);
+    assert.deepEqual([CONFIG.strategies.flush.minDropPct, CONFIG.strategies.flush.heavyVolumeMultiple, CONFIG.strategies.flush.minBuySellRatio5m, CONFIG.strategies.flush.minAboveLowPct, CONFIG.strategies.flush.minLiquidityUsd], [12, 2, 1.2, 1, 80000]);
     assert.deepEqual([CONFIG.entry.minLiquidityUsd, CONFIG.entry.minVolume24hUsd, CONFIG.entry.pullbackMinPct, CONFIG.entry.minM5Pct, CONFIG.entry.minBuySellRatio5m, CONFIG.entry.minVolume5mUsd], [80000, 150000, 4, 0.3, 1.15, 400]);
   } finally {
     for (const [p, v] of Object.entries(snapEntry)) tuner.setPath(CONFIG.entry, p, v);
@@ -675,7 +675,7 @@ test('LP check: old per-scan counters migrate to the unique-pool shape', async (
 
 test('TUNER: tightens after 3 losing test trades, never loosens a losing or paused strategy', () => {
   const tuner = require('../src/tuner');
-  const cfg = CONFIG.tuner; const now = Date.parse('2026-11-29T19:00:00Z'); const since = now - 6 * 3600e3;
+  const cfg = Object.assign({}, CONFIG.tuner, { neverTighten: false }); const now = Date.parse('2026-11-29T19:00:00Z'); const since = now - 6 * 3600e3; // decision logic still tightens; production pins it off via neverTighten
   const tr = (pct, h) => ({ openedAt: now - h * 3600e3, closedAt: now - h * 3600e3 + 60e3, pnlPct: pct });
   assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: [tr(-100, 5), tr(-20, 5), tr(-42, 4.5)] }, now, cfg, since).action, 'tighten');
   const two = tuner.decideTuner({ openTrades: [], closedTrades: [tr(-0.8, 5), tr(-7.3, 4)] }, now, cfg, since);
@@ -686,7 +686,7 @@ test('TUNER: tightens after 3 losing test trades, never loosens a losing or paus
 });
 
 test('TUNER: fresh tightening is judged only on trades in the current test window; older trades stay in stats and still block loosening', async () => {
-  const cfg = CONFIG.tuner; const now = Date.parse('2026-12-06T20:00:00Z');
+  const cfg = Object.assign({}, CONFIG.tuner, { neverTighten: false }); const now = Date.parse('2026-12-06T20:00:00Z');
   assert.equal(cfg.judgeSince.fresh, 'testStart');
   const gate = Date.parse('2026-12-06T12:00:00Z');
   const tr = (pct, at) => ({ strategy: 'fresh', openedAt: at, closedAt: at + 60e3, pnlPct: pct, pnlSol: pct / 2000, symbol: 'X', mint: 'M' + at });
@@ -809,7 +809,7 @@ test('FRESH cycle 2: canonical PumpSwap pool PDA, quote pinning check, GT parsin
     relationships: { base_token: { data: { id: 'solana_' + base } }, quote_token: { data: { id: 'solana_' + quote } }, dex: { data: { id: 'pumpswap' } } } });
   const g = S.freshMintFromGtPool(gt(SOL_MINT, 'Xpump', 10), now, fc, SOL_MINT);
   assert.equal(g.mint, 'Xpump'); assert.equal(g.symbol, 'ABC');
-  assert.equal(S.freshMintFromGtPool(gt('Xpump', SOL_MINT, 45), now, fc, SOL_MINT), null); // older than 30 min
+  assert.equal(S.freshMintFromGtPool(gt('Xpump', SOL_MINT, 75), now, fc, SOL_MINT), null); // older than 60 min
 });
 
 test('FRESH cycle 2: DexScreener discovery adds only verified canonical graduates; market data, LP check and buy quotes are pinned to that pool', async () => {

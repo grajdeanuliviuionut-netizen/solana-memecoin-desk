@@ -51,7 +51,10 @@ const CONFIG = {
     // DexScreener: pair/token/search group 300/min; profile/boost group 60/min. A few calls per 15-min run
     // plus a 4-min fresh scout stay well under both caps (hostGap 350 ms is a floor, not a target).
     dexscreenerSearchUrl: 'https://api.dexscreener.com/latest/dex/search?q={q}',
-    dexscreenerSearch: ['SOL'],
+    // 6 Dec 2026 (t43u): venue-name searches return the established, liquid pairs of each venue (a live test
+    // found 39 extra SOL-quoted coins with >= $100k liquidity and >= 3 days age that the profile/boost lists miss).
+    // The watch list was 34 such coins; flush / pullback / range can only trade what is on it.
+    dexscreenerSearch: ['SOL', 'raydium', 'meteora', 'orca', 'pumpswap', 'sol meme', 'pump', 'chill'],
     dexscreenerLists: [
       { url: 'https://api.dexscreener.com/token-profiles/latest/v1', source: 'ds-profiles' },
       { url: 'https://api.dexscreener.com/token-profiles/recent-updates/v1', source: 'ds-profiles-recent' },
@@ -250,6 +253,10 @@ const CONFIG = {
     tightenIfAvgPctBelow: 0,    // tighten one step if their average after-cost % is below this
     tightenMinTrades: 3,        // ...as soon as a strategy has 3 closed test trades (was: wait for 10)
     noLoosenIfLosing: true,
+    // 6 Dec 2026 (t43u, evening): the TUNER may never TIGHTEN. On 6 Dec it had pushed flush to $130k liquidity / 15% drops on the
+    // old (rug-heavy) trades and then sat at its loosest values with 0 trades in 10 h. Every knob's `max` is now the written
+    // rule, so the worst the TUNER can do is hold; it can only loosen toward each knob's `min` after 3 h without a buy.
+    neverTighten: true,
     // 'testStart' means the TUNER only tightens on trades opened in the current test window (s.test.startedAt).
     // Older trades stay in history and still block loosening via noLoosenIfLosing.
     judgeSince: { fresh: 'testStart', flush: 'testStart' },
@@ -273,11 +280,11 @@ const CONFIG = {
     strategyKnobs: {
       flush: [
         // cycle 2: floors pinned at the written rules (no loosening below them)
-        { path: 'minDropPct',          step: 1,     min: 12,     max: 16,      loosen: 'down' },
-        { path: 'heavyVolumeMultiple', step: 0.25,  min: 2,      max: 3,       loosen: 'down' },
-        { path: 'minBuySellRatio5m',   step: 0.05,  min: 1.2,    max: 1.5,     loosen: 'down' },
-        { path: 'minAboveLowPct',      step: 0.25,  min: 1,      max: 2,       loosen: 'down' },
-        { path: 'minLiquidityUsd',     step: 10000, min: 100000, max: 150000,  loosen: 'down', integer: true }
+        { path: 'minDropPct',          step: 1,     min: 12,     max: 12,      loosen: 'down' },
+        { path: 'heavyVolumeMultiple', step: 0.25,  min: 2,      max: 2,       loosen: 'down' },
+        { path: 'minBuySellRatio5m',   step: 0.05,  min: 1.2,    max: 1.2,     loosen: 'down' },
+        { path: 'minAboveLowPct',      step: 0.25,  min: 1,      max: 1,       loosen: 'down' },
+        { path: 'minLiquidityUsd',     step: 10000, min: 80000,  max: 80000,   loosen: 'down', integer: true }
       ],
       range: [
         // cycle 2: can't loosen past the official rules (28-day backtest: range -0.37%/trade, loosened slightly worse)
@@ -287,9 +294,9 @@ const CONFIG = {
       ],
       fresh: [
         // 6 Dec 2026: floors raised to the live tightened values, then min liquidity to $80k (see shield).
-        { path: 'minLiquidityUsd',     step: 5000,  min: 80000,  max: 100000,  loosen: 'down', integer: true },
-        { path: 'minTxns',             step: 25,    min: 225,    max: 300,     loosen: 'down', integer: true },
-        { path: 'minBuySellRatio',     step: 0.05,  min: 1.5,    max: 1.8,     loosen: 'down' }
+        { path: 'minLiquidityUsd',     step: 5000,  min: 50000,  max: 50000,   loosen: 'down', integer: true },
+        { path: 'minTxns',             step: 25,    min: 225,    max: 225,     loosen: 'down', integer: true },
+        { path: 'minBuySellRatio',     step: 0.05,  min: 1.5,    max: 1.5,     loosen: 'down' }
       ]
     }
   },
@@ -321,9 +328,9 @@ const CONFIG = {
     lpNotLockedMin: 30          // fresh pools whose LP is verifiably NOT locked/burned (re-checked after 30 min)
   },
   test: {
-    id: 'rug-shield-2026-12-06',
+    id: 'flow-2026-12-06',
     days: 7,                      // flagged complete after 7 days; the desk does NOT stop by itself
-    strategies: ['flush', 'fresh']
+    strategies: ['flush', 'fresh', 'breakout']
   },
 
   strategies: {
@@ -336,7 +343,7 @@ const CONFIG = {
     flush: {
       enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 6 Dec 2026: 0.25 -> 0.05 SOL (~2.5–3% of the 2 SOL start; one rug no longer wipes the week)
       minAgeDays: 3,              // 6 Dec 2026: 2 -> 3 (ACR was 2.42 d and went to -100%)
-      minLiquidityUsd: 100000,
+      minLiquidityUsd: 80000,     // 6 Dec 2026 (t43u, evening): 100k -> 80k = the shield / pullback floor (the TUNER had pinned 100k as its loosest value)
       minDropPct: 12,             // high -> later low inside the last 60 min (own 1-min samples), or DexScreener h1 <= -12%
       maxDropPct: 30,             // 6 Dec 2026 (Lucy): skip drops > 30% in 60 min. All 11 earlier flush buys were -12% to -19%;
                                   // ACR (-70.9% in 60 min, 2.4-day-old pool) went to -100% 9 min after the buy (-0.2502 SOL).
@@ -356,6 +363,23 @@ const CONFIG = {
                                           // a trade is >= +2.5% or the lock is armed, so a fast giveback is caught nearer the floor.
       notUpCheckMin: 30,          // at 30 min: sell if after-cost P&L <= 0
       maxHoldMin: 60              // hard cap if it was up at 30 min but never reached +5%
+    },
+    breakout: {
+      // NEW 6 Dec 2026 (t43u, evening). Volume-spike breakout on established coins, held with a trailing stop (not a fixed target).
+      // Why: pullback and flush (buy dips, take small fixed profits) lose ~0.4–1% per trade after the 0.8% round-trip cost
+      // (0.4% of it is the 2 x 0.0001 SOL paper network fee at 0.05 SOL) in the live window AND in a 10-day, 31-coin candle
+      // backtest. Same data, buying breakouts: 5-min volume >= 3x average -> -0.1%/trade, >= 4x -> 0.0%, >= 6x -> +0.74%
+      // (105 trades, 3/day, both halves positive, win rate 39%, median -1.5%). CAUTION: one coin (+103%) supplies most of the
+      // profit; without it the average is about -0.25%; the coins were picked by TODAY's liquidity (survivor bias). So this is
+      // an experiment at the smallest normal size, judged only on the new window, not a proven edge.
+      enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 5, lossStreakPauseHours: 2, // win rate ~39%: 3 losses in a row is normal, so the pause needs 5
+      minLiquidityUsd: 250000, maxLiquidityUsd: null, minAgeDays: 5,
+      minH24Pct: 0, maxH24Pct: 60,    // 24 h trend not negative; not already a vertical pump
+      highWindowMin: 120, minHistoryMin: 45, breakMarginPct: 0.3, // price >= 0.3% above the highest own sample of the last 2 h (excluding the last 5 min)
+      volMultiple: 6,                 // last-5-min volume >= 6x the 24 h average 5-min volume (DexScreener volume.m5 vs volume.h24 / 288)
+      stopLossPct: -3,
+      lockArmPct: 3, trailPoints: 2.5, // once +3% was reached, sell if P&L falls 2.5 points below its peak (also switches to 10 s quotes)
+      maxHoldMin: 180
     },
     range: {
       // Paused 30 Nov 2026 (outside data: buy-the-bottom-20% lost after costs on 7 months of big-meme prices).
@@ -386,9 +410,21 @@ const CONFIG = {
       // New floors: $80k liquidity (was $50k live / $30k written), 15 min pool age (was 5),
       // minTxns 225 and buy/sell 1.5 (the live tightened values; not loosened). Trailing at the
       // 45-min cap and the rug-ban after a -100%/no-route exit stay on.
+      // 6 Dec 2026 (t43u) – 0 FRESH signals in 10 h. Cause was DISCOVERY, not the floors: the DexScreener profile/boost
+      // lists held 0 pools under 6 h old with >= $30k liquidity in a live test, while one GeckoTerminal 5-min trending
+      // snapshot (4 calls) held 7 pools aged 15–30 min with >= $30k. (Fresh audit rows per day: 29–69 on 1–3 Dec with
+      // GT, 1 per day after the 4 Dec DexScreener-only scout.) So: one GT 5-min trending page per scout run is back
+      // (non-blocking, 429-safe); the scout no longer skips mints the main watch list already holds; every mint-only
+      // profile row is resolved (was the first 30); pool age window 15–30 -> 15–60 min.
+      // Liquidity: first-window FRESH trades under $80k lost 7 of 7 (4 of them after the 15-min age rule; avg -10.8%).
+      // So the $80k rule stays for the full size. $50k–$80k pools are allowed only at 0.02 SOL (sizeTiers), where even a
+      // rug costs 0.02 SOL (1% of the wallet) – this is a data-gathering tier, judged by the TUNER-free test window.
       enabled: true, sizeSol: 0.05, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees)
-      minPoolAgeMin: 15, maxPoolAgeMin: 30,
-      minLiquidityUsd: 80000,
+      minPoolAgeMin: 15, maxPoolAgeMin: 60,
+      minLiquidityUsd: 50000,
+      // liquidity below `ltLiquidityUsd` uses that tier's size (the shield's own liquidity floor is overridden to the same $50k)
+      sizeTiers: [{ ltLiquidityUsd: 80000, sizeSol: 0.02 }],
+      shieldMinLiquidityUsd: 50000,
       minTxns: 225,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
       minBuySellRatio: 1.5,       // buys / sells since creation
       // DexScreener lists + a short search, every 4 min. Same watch filters as before (age <= maxPoolAgeMin,
@@ -401,6 +437,16 @@ const CONFIG = {
         { url: 'https://api.dexscreener.com/token-boosts/top/v1', source: 'ds-boosts-top' }
       ],
       freshSearch: ['pump'],
+      // One GeckoTerminal 5-min trending page per scout run (every 4 min; pages rotate 1..4 => each page every 16 min,
+      // 15 calls/h vs a 30/min cap). Non-blocking: a 429 or error only skips that page (host backs off 60 s).
+      freshGtEnabled: true,
+      freshGtUrls: [
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=2&duration=5m',
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=3&duration=5m',
+        'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=4&duration=5m'
+      ],
+      maxProfileResolves: 150,     // mint-only profile/boost rows resolved per run, in tokens/v1 batches of 30 (was: first 30 only)
       // Cycle 2: FRESH trades only the canonical PumpSwap pool of a pump.fun graduate (mint ends in "pump").
       // Pool = PDA(["pool", u16 0, creator, mint, WSOL], PumpSwap) with creator = PDA(["pool-authority", mint], pump.fun).
       // At discovery it is checked on-chain: owned by PumpSwap, base = the mint, quote = WSOL, lp_supply >= minPoolLpSupplyRaw
@@ -412,7 +458,7 @@ const CONFIG = {
         pumpProgram: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',
         jupiterDexes: 'Pump.fun Amm',
         dexscreenerPairsUrl: 'https://api.dexscreener.com/latest/dex/pairs/solana/{pairs}',
-        maxResolvesPerRun: 8,      // each = 2 public-RPC calls (pool account + LP mint supply)
+        maxResolvesPerRun: 12,     // each = 2 public-RPC calls (pool account + LP mint supply)
         failCacheMin: 20           // a mint that is not a verified graduate is not re-checked for 20 min
       },
       minReserveToWatchUsd: 15000, // DexScreener liquidity.usd needed to put a new pool on the fresh watch list

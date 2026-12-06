@@ -630,7 +630,9 @@ test('TUNER decide: loosens when there is no buy in 3 h; tightens when last 10 a
   const losers = [];
   for (let i = 0; i < 10; i++) losers.push({ openedAt: now - 4 * 60 * MIN, closedAt: now - 3 * 60 * MIN, pnlPct: -1 });
   const both = { openTrades: [], closedTrades: losers }; // also no buy in 3h, but losers dominate
-  const d = tuner.decideTuner(both, now, cfg);
+  assert.equal(CONFIG.tuner.neverTighten, true);
+  assert.equal(tuner.decideTuner(both, now, cfg).action, 'hold'); // production: the TUNER never tightens (6 Dec 2026, t43u)
+  const d = tuner.decideTuner(both, now, Object.assign({}, cfg, { neverTighten: false }));
   assert.equal(d.action, 'tighten');
   assert.ok(d.avgPct < 0);
 });
@@ -827,5 +829,5 @@ test('live config (6 Dec 2026): rug-shield overhaul sizes and limits', () => {
   assert.equal(CONFIG.shield.maxCollapsePct, 30);
   assert.equal(CONFIG.shield.minLiquidityUsd, 80000);
   assert.equal(CONFIG.shield.emergencyLiqDropPct, 40);
-  assert.equal(CONFIG.test.id, 'rug-shield-2026-12-06');
+  assert.equal(CONFIG.test.id, 'flow-2026-12-06');
 });
