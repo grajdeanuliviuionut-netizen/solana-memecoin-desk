@@ -98,7 +98,7 @@ function decideTuner(state, now, cfg, sinceTs = 0, opts = {}) {
   const tClosed = Array.isArray(opts.tightenClosed) ? opts.tightenClosed : closed;
   const useN = Math.min(tClosed.length, needN);
   const avgPct = tClosed.length >= minN ? lastNAvgPct(tClosed, useN) : null;
-  if (avgPct !== null && avgPct < threshold) {
+  if (avgPct !== null && avgPct < threshold && !cfg.neverTighten) {
     return { action: 'tighten', reason: `last ${useN} closed trades average ${r2(avgPct)}% after costs (below ${threshold}%)`, avgPct, hoursSinceBuy };
   }
   // never loosen a strategy that is losing after costs, or one that is paused by its loss streak

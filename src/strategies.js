@@ -11,7 +11,7 @@ const MIN = 60 * 1000;
 const isNum = (x) => typeof x === 'number' && Number.isFinite(x);
 const ratioOf = (b, s) => (isNum(b) && isNum(s) ? (s > 0 ? b / s : (b > 0 ? Infinity : 0)) : null);
 const showRatio = (x) => (x === Infinity ? 'inf' : r2(x));
-const TEST_STRATEGIES = ['pullback', 'flush', 'range', 'fresh'];
+const TEST_STRATEGIES = ['pullback', 'flush', 'range', 'fresh', 'breakout'];
 
 function strategyOf(t) { return (t && (t.strategy || (t.entry && t.entry.strategy))) || 'pullback'; }
 
@@ -70,6 +70,39 @@ function checkFlush(m, history, cfg, now) {
   numbers.m5 = m.m5;
   if (cfg.requireM5Up && !(isNum(m.m5) && m.m5 > 0)) return { pass: false, stage: 'trigger', reason: `last 5 min ${isNum(m.m5) ? r2(m.m5) + '%' : 'missing'} (needs > 0)`, numbers };
   return { pass: true, stage: 'signal', reason: `flush: -${r2(dropPct)}% in ${cfg.dropWindowMin} min on ${r2(volMult)}x volume, buys/sells ${showRatio(ratio)}x, +${r2(aboveLowPct)}% off the low`, numbers };
+}
+
+// ---------- VOLUME BREAKOUT (6 Dec 2026, t43u) ----------
+// Established coin (deep liquidity, 24 h trend not negative) breaks above its own 2-h high on a volume spike:
+// the last 5 min traded >= volMultiple x the average 5-min volume of the last 24 h. Held with a trailing stop.
+// Backtest (31 liquid coins, 10 days of 5-min candles, 0.8% round-trip cost): spike >= 6x, h24 >= 0: +0.74% per trade,
+// both halves positive, but median -1.5% and one coin supplied most of the profit; weaker spikes were negative.
+function checkBreakout(m, history, cfg, now) {
+  if (!m) return { pass: false, stage: 'universe', reason: 'no market data', numbers: {} };
+  const ageDays = isNum(m.pairCreatedAt) ? (now - m.pairCreatedAt) / (1440 * MIN) : null;
+  const numbers = { liquidityUsd: r2(m.liquidityUsd), ageDays: r2(ageDays), h24: m.h24 };
+  if (!isNum(m.liquidityUsd) || m.liquidityUsd < cfg.minLiquidityUsd) return { pass: false, stage: 'universe', reason: `liquidity $${Math.round(m.liquidityUsd || 0)} < $${cfg.minLiquidityUsd}`, numbers };
+  if (isNum(cfg.maxLiquidityUsd) && m.liquidityUsd > cfg.maxLiquidityUsd) return { pass: false, stage: 'universe', reason: `liquidity $${Math.round(m.liquidityUsd)} > $${cfg.maxLiquidityUsd}`, numbers };
+  if (!isNum(ageDays) || ageDays < cfg.minAgeDays) return { pass: false, stage: 'universe', reason: `age ${r2(ageDays)} d < ${cfg.minAgeDays} d`, numbers };
+  if (!isNum(m.h24) || m.h24 < cfg.minH24Pct || m.h24 > cfg.maxH24Pct) return { pass: false, stage: 'universe', reason: `h24 ${isNum(m.h24) ? r2(m.h24) + '%' : 'missing'} outside ${cfg.minH24Pct}%..${cfg.maxH24Pct}%`, numbers };
+  const windowMs = cfg.highWindowMin * MIN;
+  const cover = coverageMin(history, now, windowMs);
+  numbers.historyMin = r2(cover);
+  if (cover < cfg.minHistoryMin) return { pass: false, stage: 'data', reason: `only ${r2(cover)} min of price history (< ${cfg.minHistoryMin})`, numbers };
+  // prior high: samples in the window that are older than the last 5 min (the breakout candle itself is excluded)
+  let prior = null;
+  for (const [ts, p] of history || []) if (ts >= now - windowMs && ts <= now - 5 * MIN && isNum(p) && (prior === null || p > prior)) prior = p;
+  if (prior === null) return { pass: false, stage: 'data', reason: 'no prior high in the window', numbers };
+  const abovePct = isNum(m.priceNative) && prior > 0 ? (m.priceNative / prior - 1) * 100 : null;
+  const avg5mVol = isNum(m.volume24h) ? m.volume24h / 288 : null;
+  const volMult = isNum(m.volume5m) && avg5mVol > 0 ? m.volume5m / avg5mVol : null;
+  Object.assign(numbers, { priorHigh: prior, aboveHighPct: r2(abovePct), volume5mUsd: r2(m.volume5m), avg5mVolUsd: r2(avg5mVol), volumeMultiple: r2(volMult), m5: m.m5, buys5m: m.buys5m, sells5m: m.sells5m });
+  if (!isNum(abovePct) || abovePct < cfg.breakMarginPct) return { pass: false, stage: 'setup', reason: `price ${isNum(abovePct) ? r2(abovePct) + '%' : 'n/a'} vs the ${cfg.highWindowMin}-min high (needs >= +${cfg.breakMarginPct}%)`, numbers };
+  if (!isNum(volMult)) return { pass: false, stage: 'setup', reason: 'volume missing', numbers };
+  if (volMult < cfg.volMultiple) return { pass: false, stage: 'setup', reason: `5-min volume ${r2(volMult)}x the 24 h 5-min average (< ${cfg.volMultiple}x)`, numbers };
+  if (!(isNum(m.m5) && m.m5 > 0)) return { pass: false, stage: 'trigger', reason: `last 5 min ${isNum(m.m5) ? r2(m.m5) + '%' : 'missing'} (needs > 0)`, numbers };
+  if (isNum(m.buys5m) && isNum(m.sells5m) && m.buys5m < m.sells5m) return { pass: false, stage: 'trigger', reason: `buys ${m.buys5m} < sells ${m.sells5m} in 5 min`, numbers };
+  return { pass: true, stage: 'signal', reason: `breakout: +${r2(abovePct)}% over the ${cfg.highWindowMin}-min high on ${r2(volMult)}x volume`, numbers };
 }
 
 // ---------- BIG-COIN RANGE ----------
@@ -192,6 +225,20 @@ function decideExitFlush(trade, pnlPct, cfg, now, maxQuoteFailures) {
   if (pnlPct <= cfg.stopLossPct) return { exit: true, reason: 'STOP_LOSS', note: `P&L ${r2(pnlPct)}% <= ${cfg.stopLossPct}%` };
   if (heldMin >= cfg.maxHoldMin) return { exit: true, reason: 'TIME_LIMIT', note: `held ${r2(heldMin)} min >= ${cfg.maxHoldMin} min` };
   if (heldMin >= cfg.notUpCheckMin && pnlPct <= 0) return { exit: true, reason: 'NOT_UP', note: `held ${r2(heldMin)} min, P&L ${r2(pnlPct)}% <= 0%` };
+  return { exit: false, reason: null };
+}
+
+// BREAKOUT: hard stop, then a trailing stop once the peak reaches lockArmPct; hard time cap.
+function decideExitBreakout(trade, pnlPct, cfg, now, maxQuoteFailures) {
+  const heldMin = (now - trade.openedAt) / MIN;
+  if ((trade.quoteFailures || 0) >= maxQuoteFailures) return { exit: true, reason: 'QUOTE_FAILED', note: `${trade.quoteFailures} sell quotes failed in a row – closing at last good quote` };
+  if (!isNum(pnlPct)) return { exit: false, reason: null };
+  if (pnlPct <= cfg.stopLossPct) return { exit: true, reason: 'STOP_LOSS', note: `P&L ${r2(pnlPct)}% <= ${cfg.stopLossPct}%` };
+  const peak = Math.max(isNum(trade.peakPnlPct) ? trade.peakPnlPct : pnlPct, pnlPct);
+  if (peak >= cfg.lockArmPct && pnlPct <= peak - cfg.trailPoints) {
+    return { exit: true, reason: 'TRAIL_STOP', note: `peak +${r2(peak)}% (>= +${cfg.lockArmPct}%), now ${r2(pnlPct)}% is ${r2(peak - pnlPct)} points below it (trail ${cfg.trailPoints})` };
+  }
+  if (heldMin >= cfg.maxHoldMin) return { exit: true, reason: 'TIME_LIMIT', note: `held ${r2(heldMin)} min >= ${cfg.maxHoldMin} min` };
   return { exit: false, reason: null };
 }
 
@@ -383,7 +430,7 @@ function checkLpLock(info, cfg) {
 module.exports = {
   findPda, canonicalPumpSwapPool, quoteOnlyVia, freshMintFromDsPair, freshMintFromGtPool,
   encodeBase58, lpFromRugcheck, parsePumpSwapPool, burnedPct, checkLpLock,
-  TEST_STRATEGIES, strategyOf, biggestDrop, checkFlush, rangeFromCandles, lastTwoCandles, candleTurnsUp, checkRange,
+  TEST_STRATEGIES, strategyOf, biggestDrop, checkFlush, checkBreakout, decideExitBreakout, rangeFromCandles, lastTwoCandles, candleTurnsUp, checkRange,
   checkFresh, freshFromGtPool, tradePnl, restLegPct, splitRaw, decideExitFlush, decideExitRange, decideExitFresh,
   checkStrategyCooldown, bookStrategyLoss, inTest, testDay
 };

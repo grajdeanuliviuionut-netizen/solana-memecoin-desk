@@ -199,6 +199,7 @@ class Desk {
       const addMint = (mint, symbol, name, source, extra = {}) => {
         if (!mint || skipMints.has(mint) || (symbol && skipRe.test(symbol))) { skipped++; return; }
         seen++;
+        if (s.freshWatch[mint] && !s.watchlist[mint]) return; // a young graduate held by the FRESH scout stays there (not re-added as "established")
         const w = s.watchlist[mint];
         if (w) {
           w.lastSeen = now;
@@ -297,21 +298,35 @@ class Desk {
       const lists = fc.freshDsLists || [];
       const searchUrl = (CONFIG.discovery.dexscreenerSearchUrl || 'https://api.dexscreener.com/latest/dex/search?q={q}');
       let dsOk = 0; let dsFail = 0; let added = 0; let notPump = 0; let notGraduate = 0; let resolves = 0; let listed = 0;
+      let gtOk = 0; let gtFail = 0; let gtPools = 0; let profileRows = 0; let profileResolved = 0; let demoted = 0;
       const byMint = {};
-      const considerPair = (pair, source) => {
-        const g = S.freshMintFromDsPair(pair, now, fc, SOL_MINT);
+      // 6 Dec 2026 (t43u): a mint on the main watch list used to be skipped here for good. The main scout adds every
+      // profile / boost token (any age) every 15 min, so brand-new graduates were often claimed by the watch list first and
+      // then judged as "established" (age < 3 d => rejected) – FRESH never saw them. Now such a mint is only skipped when its
+      // own market snapshot shows an old pair; a young one is taken over by FRESH (and leaves the watch list on success).
+      const windowMs = (fc.maxPoolAgeMin + 30) * MIN;
+      const heldByWatchlist = (mint) => {
+        if (!s.watchlist[mint]) return false;
+        if (s.openTrades.some((t) => t.mint === mint)) return true;
+        const mk = s.market[mint];
+        if (!mk || !Number.isFinite(mk.pairCreatedAt)) return false; // no snapshot yet: cannot tell it is established
+        return now - mk.pairCreatedAt > windowMs;
+      };
+      const considerG = (g, source) => {
         if (!g || skipMints.has(g.mint) || skipRe.test(g.symbol)) return;
-        if (s.watchlist[g.mint] || s.freshWatch[g.mint]) return;
+        if (s.freshWatch[g.mint] || heldByWatchlist(g.mint)) return;
         const prev = byMint[g.mint];
         if (!prev || (g.dsReserveUsd || 0) > (prev.dsReserveUsd || 0)) byMint[g.mint] = Object.assign({}, g, { listedVia: source });
       };
+      const considerPair = (pair, source) => considerG(S.freshMintFromDsPair(pair, now, fc, SOL_MINT), source);
       const pendingMints = []; // profile/boost rows with no pair payload yet
       const considerToken = (row, source) => {
         if (!row) return;
         const chain = row.chainId || row.chain;
         if (chain && chain !== 'solana') return;
         const mint = row.tokenAddress || row.address || (row.token && (row.token.address || row.token.tokenAddress));
-        if (!mint || s.watchlist[mint] || s.freshWatch[mint] || byMint[mint] || skipMints.has(mint)) return;
+        if (!mint || s.freshWatch[mint] || byMint[mint] || skipMints.has(mint) || heldByWatchlist(mint)) return;
+        if (cc && cc.enabled && !mint.endsWith(cc.mintSuffix)) return; // only pump.fun graduates are traded; saves resolve calls
         const symbol = row.symbol || (row.token && row.token.symbol) || '';
         if (symbol && skipRe.test(symbol)) return;
         pendingMints.push({ mint, symbol, source });
@@ -335,18 +350,37 @@ class Desk {
         listed += pairs.length;
         for (const pair of pairs) considerPair(pair, 'ds-search:' + q);
       }
-      // Profile/boost rows are often mint-only: one tokens/v1 batch fills age + liquidity so we do not loosen the watch filters.
-      const need = pendingMints.filter((x, i, a) => a.findIndex((y) => y.mint === x.mint) === i).slice(0, 30);
-      if (need.length) {
-        const res = await fetchJson(CONFIG.market.dexscreenerUrl.replace('{mints}', need.map((x) => x.mint).join(',')));
-        if (!res.ok || !Array.isArray(res.data)) dsFail++;
+      // One GeckoTerminal 5-min trending page per run (rotating 1..4). Non-blocking: any failure only skips that page.
+      if (fc.freshGtEnabled && Array.isArray(fc.freshGtUrls) && fc.freshGtUrls.length) {
+        const n = fc.freshGtUrls.length;
+        const idx = (Number.isInteger(s.freshGtPage) ? s.freshGtPage : 0) % n;
+        s.freshGtPage = (idx + 1) % n;
+        const res = await fetchJson(fc.freshGtUrls[idx]);
+        const rows = res.ok && res.data && Array.isArray(res.data.data) ? res.data.data : null;
+        if (!rows) { gtFail++; }
         else {
-          dsOk++;
-          const srcByMint = Object.fromEntries(need.map((x) => [x.mint, x.source]));
-          for (const pair of res.data) {
-            const mint = pair && pair.baseToken && pair.baseToken.address;
-            considerPair(pair, srcByMint[mint] || 'ds-tokens');
+          gtOk++; gtPools += rows.length;
+          for (const pool of rows) {
+            const g = S.freshMintFromGtPool(pool, now, fc, SOL_MINT);
+            if (!g || !(g.gtReserveUsd >= fc.minReserveToWatchUsd)) continue;
+            considerG({ mint: g.mint, dsPool: g.gtPool, dex: g.dex, symbol: g.symbol, dsPoolCreatedAt: g.gtPoolCreatedAt, dsReserveUsd: g.gtReserveUsd }, 'gt-trending-5m');
           }
+        }
+      }
+      // Profile/boost rows are often mint-only: tokens/v1 batches of 30 fill age + liquidity. ALL rows are resolved now
+      // (it used to stop after the first 30; on 6 Dec 30 of 61 rows were never looked at).
+      const needAll = pendingMints.filter((x, i, a) => a.findIndex((y) => y.mint === x.mint) === i);
+      profileRows = needAll.length;
+      const need = needAll.slice(0, fc.maxProfileResolves || 150);
+      for (let i = 0; i < need.length; i += CONFIG.market.batchSize) {
+        const part = need.slice(i, i + CONFIG.market.batchSize);
+        const res = await fetchJson(CONFIG.market.dexscreenerUrl.replace('{mints}', part.map((x) => x.mint).join(',')));
+        if (!res.ok || !Array.isArray(res.data)) { dsFail++; continue; }
+        dsOk++; profileResolved += part.length;
+        const srcByMint = Object.fromEntries(part.map((x) => [x.mint, x.source]));
+        for (const pair of res.data) {
+          const mint = pair && pair.baseToken && pair.baseToken.address;
+          considerPair(pair, srcByMint[mint] || 'ds-tokens');
         }
       }
       for (const g of Object.values(byMint)) {
@@ -358,6 +392,7 @@ class Desk {
           resolves++;
           const r = await this.resolveCanonicalPool(g.mint, now);
           if (!r.ok) { s.freshResolve[g.mint] = { at: now, reason: r.reason }; notGraduate++; continue; }
+          if (s.watchlist[g.mint] && !s.openTrades.some((t) => t.mint === g.mint)) { delete s.watchlist[g.mint]; demoted++; }
           s.freshWatch[g.mint] = { mint: g.mint, quote: SOL_MINT, pool: r.pool, pinned: true, symbol: g.symbol,
             poolCreatedAt: g.dsPool === r.pool ? g.dsPoolCreatedAt : g.dsPoolCreatedAt,
             ageFromCanonical: g.dsPool === r.pool,
@@ -367,7 +402,6 @@ class Desk {
           added++;
           continue;
         }
-        if (s.watchlist[g.mint]) continue;
         if (!s.freshWatch[g.mint]) {
           s.freshWatch[g.mint] = { mint: g.mint, quote: SOL_MINT, pool: g.dsPool, symbol: g.symbol,
             poolCreatedAt: g.dsPoolCreatedAt, reserveUsd: g.dsReserveUsd, listedVia: g.listedVia, firstSeen: now };
@@ -375,10 +409,11 @@ class Desk {
         }
       }
       if (s.freshResolve) for (const [k, v] of Object.entries(s.freshResolve)) if (now - v.at > (cc && cc.failCacheMin * MIN || 0)) delete s.freshResolve[k];
-      s.freshScout = { at: new Date(now).toISOString(), source: 'dexscreener', lists: lists.length, searches: (fc.freshSearch || []).length, pools: listed, added, notPump, notGraduate, resolves, dsOk, dsFail };
+      s.freshScout = { at: new Date(now).toISOString(), source: 'dexscreener+gt-5m-trending', lists: lists.length, searches: (fc.freshSearch || []).length, pools: listed, added, notPump, notGraduate, resolves, dsOk, dsFail,
+        gt: { ok: gtOk, failed: gtFail, pools: gtPools }, profileRows, profileResolved, demoted };
       this.expireFresh(now);
       const ds = rateLine('api.dexscreener.com');
-      console.log(`[ds] fresh ok=${ds.ok} fail=${ds.fail} backingOff=${ds.backingOff} added=${added} listed=${listed} notPump=${notPump} notGraduate=${notGraduate}`);
+      console.log(`[ds] fresh ok=${ds.ok} fail=${ds.fail} backingOff=${ds.backingOff} added=${added} listed=${listed} notPump=${notPump} notGraduate=${notGraduate} gt_ok=${gtOk} gt_fail=${gtFail} gt_pools=${gtPools} profile_rows=${profileRows} resolved=${profileResolved} demoted=${demoted}`);
       if (added) this.say('SCOUT', `Fresh pools: ${added} new pool(s) added from DexScreener. Fresh watch list: ${Object.keys(s.freshWatch).length}.`, { added, freshWatch: Object.keys(s.freshWatch).length, notPump, notGraduate }, 'report');
     } catch (e) {
       this.agentError('SCOUT', `fresh pools: ${e.message}`);
@@ -653,8 +688,8 @@ class Desk {
   async scanForEntries() {
     const s = this.state; const now = Date.now();
     const on = (k) => CONFIG.strategies[k] && CONFIG.strategies[k].enabled;
-    const byStrat = { pullback: [], flush: [], range: [], fresh: [] };
-    const univ = { pullback: 0, flush: 0, range: 0, fresh: 0 };
+    const byStrat = { pullback: [], flush: [], range: [], fresh: [], breakout: [] };
+    const univ = { pullback: 0, flush: 0, range: 0, fresh: 0, breakout: 0 };
 
     // PULLBACK (rules in CONFIG.entry): universe -> trend -> pullback -> bounce
     this.agent('TREND', { status: 'working', lastRunAt: new Date().toISOString() });
@@ -696,7 +731,7 @@ class Desk {
     }
 
     // FLUSH, RANGE (established coins on the watch list) and FRESH (fresh watch list)
-    const stageCount = { flush: {}, range: {}, fresh: {} };
+    const stageCount = { flush: {}, range: {}, fresh: {}, breakout: {} };
     const note = (k, res) => { stageCount[k][res.stage] = (stageCount[k][res.stage] || 0) + 1; };
     const mk = (k, mint, res) => {
       const shell = { pass: true, reason: res.reason, numbers: res.numbers };
@@ -709,6 +744,11 @@ class Desk {
           const r = S.checkFlush(m, s.history[mint], CONFIG.strategies.flush, now); note('flush', r);
           if (r.stage !== 'universe') univ.flush++;
           if (r.pass) byStrat.flush.push(mk('flush', mint, r));
+        }
+        if (on('breakout')) {
+          const r = S.checkBreakout(m, s.history[mint], CONFIG.strategies.breakout, now); note('breakout', r);
+          if (r.stage !== 'universe') univ.breakout++;
+          if (r.pass) byStrat.breakout.push(mk('breakout', mint, r));
         }
         if (on('range')) {
           const r = S.checkRange(m, s.history[mint], this.rangeFor(mint, now), CONFIG.strategies.range, now); note('range', r);
@@ -729,11 +769,11 @@ class Desk {
     const sig = {};
     for (const k of Object.keys(byStrat)) sig[k] = byStrat[k].filter((c) => c.strategy === k).length;
     this.agent('BOUNCE', { status: 'idle', runs: s.agents.BOUNCE.runs + 1 });
-    this.say('BOUNCE', `Signals this scan: pullback ${sig.pullback} (${inPullback} in a pullback), flush ${sig.flush}, range ${sig.range}, fresh ${sig.fresh}.`,
+    this.say('BOUNCE', `Signals this scan: pullback ${sig.pullback} (${inPullback} in a pullback), flush ${sig.flush}, range ${sig.range}, fresh ${sig.fresh}, breakout ${sig.breakout}.`,
       { signals: sig, inPullback, momentum: momentumN, rejectedBy: bounceVeto, stages: stageCount }, 'report', 'CHIEF');
     this.recordSignals(byStrat, now);
     // gate memory: skip coins / pools that recently failed a gate for a reason that won't change in minutes
-    const skipped = { pullback: 0, flush: 0, range: 0, fresh: 0 };
+    const skipped = { pullback: 0, flush: 0, range: 0, fresh: 0, breakout: 0 };
     const gm = s.gateMemory || (s.gateMemory = {});
     for (const [mint, g] of Object.entries(gm)) if (!(g.until > now)) delete gm[mint];
     for (const k of Object.keys(byStrat)) {
@@ -770,7 +810,7 @@ class Desk {
       passing: Object.fromEntries(Object.entries(byStrat).map(([k, list]) => [k, list.filter((c) => c.strategy === k).map((c) => (s.market[c.mint] && s.market[c.mint].symbol) || c.mint.slice(0, 6))])) };
     // ONE log line per scan
     const watched = Object.keys(s.watchlist).length;
-    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} LP_reject=${pass.LP_reject} LP_pools_rejected=${s.lpRejects && s.lpRejects.pools ? s.lpRejects.uniquePools : 0} SKIP_known_fail=${skipped.pullback + skipped.flush + skipped.range + skipped.fresh} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
+    console.log(`[scan] ${new Date().toISOString()} watched=${watched} fresh_watched=${Object.keys(s.freshWatch).length} ranges=${Object.keys(s.ranges).filter((k) => Number.isFinite(s.ranges[k].high)).length} universe=${universe.length} TREND_pass=${trending.length} PULLBACK_pass=${inPullback} BOUNCE_pass=${sig.pullback} MOMENTUM_pass=${momentumN} SIG pullback=${sig.pullback} flush=${sig.flush} range=${sig.range} fresh=${sig.fresh} breakout=${sig.breakout} UNIV flush=${univ.flush} range=${univ.range} fresh=${univ.fresh} breakout=${univ.breakout} RISK_pass=${pass.RISK} SAFETY_pass=${pass.SAFETY} LP_reject=${pass.LP_reject} LP_pools_rejected=${s.lpRejects && s.lpRejects.pools ? s.lpRejects.uniquePools : 0} SKIP_known_fail=${skipped.pullback + skipped.flush + skipped.range + skipped.fresh + skipped.breakout} COST_pass=${pass.COST} CHIEF_approved=${pass.CHIEF} new_trades=${s.closedTrades.length + s.openTrades.length - before} open=${s.openTrades.length} balance=${R.r4(s.balanceSol)} SOL test=${td ? td.label.replace(/ /g, '_') : 'none'}`);
   }
 
   // Signals = entry-rule passes before RISK / SAFETY / COST / CHIEF. scanPasses counts every scan a coin passes;
@@ -809,7 +849,7 @@ class Desk {
       this.agent('CHIEF', { status: 'working', lastRunAt: new Date().toISOString() });
       const strat = c.strategy || 'pullback';
       const sc = this.stratCfg(strat);
-      const size = sc.sizeSol || CONFIG.paper.tradeSizeSol;
+      const size = this.sizeFor(strat, m); c.sizeSol = size; // tiered by liquidity where the strategy declares sizeTiers
       if (sc && sc.enabled === false) {
         const rec = { ts: new Date().toISOString(), mint: c.mint, symbol: sym, strategy: strat, decision: 'veto', reason: `${strat} is switched off (open trades still exit normally)`, reports: [] };
         s.decisions.push(rec); if (s.decisions.length > 100) s.decisions.splice(0, s.decisions.length - 100);
@@ -902,7 +942,7 @@ class Desk {
             || (c.signal && c.signal.numbers && c.signal.numbers.ageDays) || null,
           poolAgeMin: (c.signal && c.signal.numbers && c.signal.numbers.poolAgeMin) || null,
           liqSamples: (s.liqHistory && s.liqHistory[c.mint]) || []
-        }, CONFIG.shield);
+        }, Object.assign({}, CONFIG.shield, Number.isFinite(sc.shieldMinLiquidityUsd) ? { minLiquidityUsd: sc.shieldMinLiquidityUsd } : {}));
         if (safety) safety.numbers = Object.assign({}, safety.numbers, { shield: sh.numbers });
         if (!sh.pass) {
           safety = { pass: false, reason: `rug shield: ${sh.reason}`, numbers: Object.assign({}, (safety && safety.numbers) || {}, sh.numbers) };
@@ -1131,11 +1171,20 @@ class Desk {
     return { cancel: false, quote: res.data, numbers };
   }
 
+  // Trade size for a candidate: the strategy's sizeSol, or a smaller tier when liquidity is below a tier's limit.
+  sizeFor(strat, m) {
+    const sc = this.stratCfg(strat) || {};
+    let size = sc.sizeSol || CONFIG.paper.tradeSizeSol;
+    const liq = m ? Number(m.liquidityUsd) : NaN;
+    for (const t of sc.sizeTiers || []) if (Number.isFinite(liq) && liq < t.ltLiquidityUsd && t.sizeSol < size) size = t.sizeSol;
+    return size;
+  }
+
   // ---------- EXECUTOR: paper buy ----------
   paperBuy(c, m, buyQuote, sellOutLamports, reports, decision, aiNote, safety, cost, reQuote) {
     const s = this.state; const now = Date.now();
     const strat = c.strategy || 'pullback';
-    const size = this.stratCfg(strat).sizeSol || CONFIG.paper.tradeSizeSol; const fee = CONFIG.paper.networkFeeSolPerSwap;
+    const size = c.sizeSol || this.sizeFor(strat, m); const fee = CONFIG.paper.networkFeeSolPerSwap;
     const initialSellSol = sellOutLamports / 1e9;
     const sig = (c.signal && c.signal.numbers) || {};
     const pnl = R.afterCostPnl(initialSellSol, size, fee);
@@ -1188,6 +1237,7 @@ class Desk {
     const strat = S.strategyOf(t);
     const cfg = (!t.legacy && strat === 'flush') ? CONFIG.strategies.flush
       : (!t.legacy && strat === 'fresh') ? CONFIG.strategies.fresh
+      : (!t.legacy && strat === 'breakout') ? CONFIG.strategies.breakout
       : CONFIG.exits;
     return Boolean(cfg && Number.isFinite(cfg.lockArmPct) && peak != null && peak >= cfg.lockArmPct);
   }
@@ -1254,6 +1304,7 @@ class Desk {
       const m = this.state.market[t.mint];
       return S.decideExitRange(t, pnlPct, CONFIG.strategies.range, now, mqf, m && !m.stale ? m.priceNative : null);
     }
+    if (!t.legacy && strat === 'breakout') return S.decideExitBreakout(t, pnlPct, CONFIG.strategies.breakout, now, mqf);
     if (!t.legacy && strat === 'fresh') return S.decideExitFresh(t, pnlPct, legPct, CONFIG.strategies.fresh, now, mqf);
     return R.decideExit(t, pnlPct, CONFIG.exits, now);
   }
@@ -1469,6 +1520,23 @@ class Desk {
     };
   }
 
+  // Trade-flow watchdog for the review routine: alert if the desk has opened no paper trade for 24 h.
+  tradeFlow(now = Date.now()) {
+    const s = this.state; const startedAt = s.test && s.test.startedAt || 0;
+    const all = s.closedTrades.concat(s.openTrades);
+    let last = 0; let n24 = 0; let nWindow = 0;
+    for (const t of all) {
+      if (t.openedAt > last) last = t.openedAt;
+      if (now - t.openedAt <= 24 * 3600e3) n24++;
+      if (t.openedAt >= startedAt) nWindow++;
+    }
+    const since = Math.max(last, startedAt || 0);
+    const hours = since ? (now - since) / 3600e3 : null;
+    return { lastBuyAt: last ? new Date(last).toISOString() : null, hoursSinceLastBuy: hours == null ? null : R.r2(hours),
+      tradesLast24h: n24, tradesInTestWindow: nWindow, zeroTradeHoursAlert: 24, alert: hours != null && hours >= 24,
+      note: 'alert = true when 24 h pass with no paper buy (counted from the later of the last buy and the test start)' };
+  }
+
   testStatus(now = Date.now()) {
     const s = this.state; const td = S.testDay(s.test, now);
     if (!s.test) return null;
@@ -1491,7 +1559,7 @@ class Desk {
       const limK = R.checkRiskLimits(this.riskSnapshot(), CONFIG.risk, size, now);
       const lastHour = hourly.length ? hourly[hourly.length - 1] : null;
       Object.assign(res[k], {
-        enabled: Boolean(sc.enabled), sizeSol: size, maxRoundTripPct: sc.maxRoundTripPct,
+        enabled: Boolean(sc.enabled), sizeSol: size, sizeTiers: sc.sizeTiers || null, maxRoundTripPct: sc.maxRoundTripPct,
         risk: { consecutiveLosses: sr.consecutiveLosses, cooldownUntil: sr.cooldownUntil ? new Date(sr.cooldownUntil).toISOString() : null, dayPnlSol: R.r4(sr.dayPnlSol), paused: !cool.pass },
         buying: { allowed: Boolean(sc.enabled) && cool.pass && limK.pass, reason: !sc.enabled ? 'disabled' : (!cool.pass ? cool.reason : limK.reason) },
         signals: { scanPasses: sig.scanPasses, episodes: sig.episodes, passingNow: (sig.passingNow || []).length, lastSignalAt: sig.lastSignalAt || null,
@@ -1567,6 +1635,7 @@ class Desk {
       strategies: this.strategyStatus(now),
       strategyShared: this.lastShared || null,
       lastScan: s.lastScan || null,
+      tradeFlow: this.tradeFlow(now),
       freshScout: s.freshScout || null, // last FRESH scout run: GT page, pools seen, canonical graduates added, skips
       freshAudit: (() => { const a = this.freshAuditStatus(now); return { sizeSol: a.sizeSol, enforce: a.enforce, enforceAfter: a.enforceAfter, active: a.active, count: a.count, entries: a.entries.slice(-10).reverse() }; })(),
       config: CONFIG
