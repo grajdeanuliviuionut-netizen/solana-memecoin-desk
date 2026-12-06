@@ -205,10 +205,28 @@ const CONFIG = {
     noRouteBooksZero: true  // ...but if Jupiter says "No routes found" (liquidity gone), the rest is booked at 0 SOL (test strategies)
   },
 
+  // Universal pre-buy rug shield + in-trade liquidity shock exit. Applies to EVERY strategy, on top of
+  // that strategy's own entry rules. 6 Dec 2026 (t33u): 97% of the 7-day test loss was five rugs /
+  // dead-quote exits (QI#1, ACR, NVIDIA, 黑马币, RUNNER). Normal trades were about flat after costs.
+  shield: {
+    maxSingleNonPoolHolderPct: 20,  // veto if any one non-pool holder has more than this; QI investigation 99.9%
+    maxLiqDropPct: 25,              // veto if liquidity fell this much over ~15 min or 1 h (needs our own samples)
+    liqDropLookbacksMs: [15 * 60 * 1000, 60 * 60 * 1000],
+    liqKeepMs: 90 * 60 * 1000,
+    liqSampleGapMs: 50 * 1000,
+    maxCollapsePct: 30,             // veto if h1 or h6 is <= -30 (ACR was h1 -69.9%, h6 -63.1%)
+    minLiquidityUsd: 80000,         // early FRESH rugs were $36k–$56k; the FRESH winners were $96k and $141k
+    minAgeDays: 3,                  // for pools >= 1 day old (flush ACR was 2.42 d)
+    minPoolAgeMin: 15,              // for young pools; NVIDIA 14 min, 黑马币 8.8, RUNNER 10.7; Warren was 15.5
+    maxPriceImpactPct: 8,           // Jupiter buy or sell quote, right before the paper buy
+    minSellRecoverPct: 90,          // sell quote must return at least this % of the buy (strategy cost caps are tighter)
+    emergencyLiqDropPct: 40         // exit an open trade if DexScreener liquidity vs entry has fallen this much
+  },
+
   risk: {
     maxOpenTrades: 3,
-    maxSolInTrades: 0.75,       // owner 2026-12-02: 0.3 -> 0.75 (3 trades of 0.25 SOL)
-    dailyLossLimitSol: -0.5,    // owner 2026-12-02: scaled with the bigger size (was -0.2)    // stop buying for the rest of the UTC day at this closed P&L
+    maxSolInTrades: 0.15,       // 6 Dec 2026: 3 trades of 0.05 SOL (was 0.75 when size was 0.25)
+    dailyLossLimitSol: -0.15,   // about three full losses at 0.05 SOL (was -0.5 with the bigger size)
     maxConsecutiveLosses: 3,
     lossStreakPauseHours: 3,
     reviewBalanceSol: 1.0       // below this paper balance: stop buying, REVIEW NEEDED
@@ -232,9 +250,9 @@ const CONFIG = {
     tightenIfAvgPctBelow: 0,    // tighten one step if their average after-cost % is below this
     tightenMinTrades: 3,        // ...as soon as a strategy has 3 closed test trades (was: wait for 10)
     noLoosenIfLosing: true,
-    // Only trades opened at/after these times may make the TUNER tighten a strategy. Older trades stay in results and stats
-    // (and still block loosening via noLoosenIfLosing). fresh: first LP-gated deploy, 29 Nov 2026 14:59 UK (GMT = UTC).
-    judgeSince: { fresh: '2026-11-29T14:59:00Z', flush: '2026-11-29T19:24:00Z' }, // flush: cycle-2 rules (max 3% off low, m5 up, profit lock) deployed 29 Nov 19:24 UK
+    // 'testStart' means the TUNER only tightens on trades opened in the current test window (s.test.startedAt).
+    // Older trades stay in history and still block loosening via noLoosenIfLosing.
+    judgeSince: { fresh: 'testStart', flush: 'testStart' },
         // never loosen a strategy whose closed test trades average below 0% after costs (>= 2 trades), or while it is paused
     // Each hour, every listed knob moves one step. loosen:'down' means smaller is looser.
     // min = loosest allowed for 'down' knobs, tightest allowed for 'up' knobs (momentum h1 max).
@@ -268,15 +286,18 @@ const CONFIG = {
         { path: 'minLiquidityUsd',     step: 100000, min: 1000000, max: 1500000, loosen: 'down', integer: true }
       ],
       fresh: [
-        { path: 'minLiquidityUsd',     step: 5000,  min: 30000,  max: 50000,   loosen: 'down', integer: true }, // cycle 2: floor 25k -> 30k (the $30k floor stays)
-        { path: 'minTxns',             step: 25,    min: 100,    max: 300,     loosen: 'down', integer: true },
-        { path: 'minBuySellRatio',     step: 0.05,  min: 1.25,   max: 1.8,     loosen: 'down' }
+        // 6 Dec 2026: floors raised to the live tightened values, then min liquidity to $80k (see shield).
+        { path: 'minLiquidityUsd',     step: 5000,  min: 80000,  max: 100000,  loosen: 'down', integer: true },
+        { path: 'minTxns',             step: 25,    min: 225,    max: 300,     loosen: 'down', integer: true },
+        { path: 'minBuySellRatio',     step: 0.05,  min: 1.5,    max: 1.8,     loosen: 'down' }
       ]
     }
   },
 
-  // ---------- 7-day strategy test: four strategies side by side, ONE shared 2.0 SOL paper wallet ----------
-  // Shared (whole desk): max 3 open, max 0.3 SOL in trades, -0.2 SOL daily stop, REVIEW NEEDED below 1.5 SOL.
+  // ---------- Strategy test window on ONE shared 2.0 SOL paper wallet ----------
+  // 6 Dec 2026 (t33u): new window after the rug-shield overhaul. Earlier trades stay in history
+  // (tagged legacy when this id first starts) and are left out of the comparison.
+  // Shared (whole desk): max 3 open, max 0.15 SOL in trades, -0.15 SOL daily stop, REVIEW NEEDED below 1.0 SOL.
   // Per strategy: its own trade size, cost cap, exits, TUNER knobs, signal counts and 3-loss / 3-h cooldown.
   // One-shot manual unlocks of ONE strategy's loss-streak pause, asked for by the user.
   // Applied once at startup (recorded in state.manualUnlocks, never re-applied) and only before validUntil.
@@ -300,9 +321,9 @@ const CONFIG = {
     lpNotLockedMin: 30          // fresh pools whose LP is verifiably NOT locked/burned (re-checked after 30 min)
   },
   test: {
-    id: 'four-strategies-7d-2026-11',
+    id: 'rug-shield-2026-12-06',
     days: 7,                      // flagged complete after 7 days; the desk does NOT stop by itself
-    strategies: ['pullback', 'flush', 'range', 'fresh']
+    strategies: ['flush', 'fresh']
   },
 
   strategies: {
@@ -310,11 +331,11 @@ const CONFIG = {
       // Paused 5 Dec 2026 (Lucy): 11 test trades, -0.64% avg after costs, -0.0163 SOL; 6 of 11 lost and 4 of those
       // were BOUNCE_FAILED (barely bounced at 30 min). At 0.25 SOL: 4 trades, 3 losses in a row, -0.0154 SOL.
       // Open trades still exit under the usual rules. Set enabled:true to turn it back on. Code is kept.
-      enabled: false, sizeSol: 0.25, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3 // owner 2026-12-02: 0.1 -> 0.25 SOL
+      enabled: false, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3 // 6 Dec 2026: 0.25 -> 0.05 SOL (paused; negative expectancy, not re-enabled)
     },
     flush: {
-      enabled: true, sizeSol: 0.25, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // owner 2026-12-02: 0.1 -> 0.25 SOL
-      minAgeDays: 2,
+      enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 6 Dec 2026: 0.25 -> 0.05 SOL (~2.5–3% of the 2 SOL start; one rug no longer wipes the week)
+      minAgeDays: 3,              // 6 Dec 2026: 2 -> 3 (ACR was 2.42 d and went to -100%)
       minLiquidityUsd: 100000,
       minDropPct: 12,             // high -> later low inside the last 60 min (own 1-min samples), or DexScreener h1 <= -12%
       maxDropPct: 30,             // 6 Dec 2026 (Lucy): skip drops > 30% in 60 min. All 11 earlier flush buys were -12% to -19%;
@@ -339,7 +360,7 @@ const CONFIG = {
     range: {
       // Paused 30 Nov 2026 (outside data: buy-the-bottom-20% lost after costs on 7 months of big-meme prices).
       // Open trades still exit under the usual rules. Set enabled:true to turn it back on. Code is kept.
-      enabled: false, sizeSol: 0.1, maxRoundTripPct: 0.5, maxConsecutiveLosses: 3, lossStreakPauseHours: 3,
+      enabled: false, sizeSol: 0.05, maxRoundTripPct: 0.5, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 6 Dec 2026: 0.1 -> 0.05; stays paused (sample too small, no proven edge)
       minLiquidityUsd: 1000000,
       bottomZonePct: 20,          // price in the bottom 20% of the 24h high-low range
       minRangeWidthPct: 3,        // (high-low)/low >= 3%, so the middle of the range is worth more than the costs
@@ -359,18 +380,17 @@ const CONFIG = {
       takeProfitPct: 3, stopLossPct: -2.5, maxHoldMin: 180   // + exit when price reaches the range middle
     },
     fresh: {
-      // Paused 3 Dec 2026 17:21 UK after another FRESH rug: QI (FbsQM3…, pool 6tMyouh48…)
-      // closed STOP_LOSS at -100.33% / exit 0 SOL in 3.35 min (14:28–14:31 UK). It had passed
-      // LP lock (100% burned), RugCheck vetoes, serial-creator (RugCheck omitted creatorTokens)
-      // and the re-quote-gain cap (−0.08%). Jupiter still returned a dust sell quote (not a
-      // missing-route artefact). Improvement plan t24u: stop FRESH on another rug. Open trades
-      // still exit under the usual rules. Code is kept. Only Liviu or a later review may set
-      // enabled:true to resume.
-      enabled: false, sizeSol: 0.05, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees)
-      minPoolAgeMin: 5, maxPoolAgeMin: 30,
-      minLiquidityUsd: 30000,
-      minTxns: 150,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
-      minBuySellRatio: 1.4,       // buys / sells since creation
+      // Re-enabled 6 Dec 2026 (t33u) behind the universal rug shield, at 0.05 SOL (~2.5–3% of the wallet).
+      // The only large winners in the first test window were FRESH runners (Warren +77.83% trail,
+      // QI#2 +21.16%). The first-window FRESH loss was almost all rugs on thin, very new pools.
+      // New floors: $80k liquidity (was $50k live / $30k written), 15 min pool age (was 5),
+      // minTxns 225 and buy/sell 1.5 (the live tightened values; not loosened). Trailing at the
+      // 45-min cap and the rug-ban after a -100%/no-route exit stay on.
+      enabled: true, sizeSol: 0.05, maxRoundTripPct: 2.5, includeNetworkFeesInRoundTrip: true, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 2.5% all-in (quote + two 0.0001 SOL fees)
+      minPoolAgeMin: 15, maxPoolAgeMin: 30,
+      minLiquidityUsd: 80000,
+      minTxns: 225,               // buys + sells since the pool was created (DexScreener txns.h1; pool < 1 h old)
+      minBuySellRatio: 1.5,       // buys / sells since creation
       // DexScreener lists + a short search, every 4 min. Same watch filters as before (age <= maxPoolAgeMin,
       // reserve >= minReserveToWatchUsd, pump.fun graduate + canonical pool). Buy rules are unchanged.
       // Scout still runs while FRESH is paused so /api/fresh-audit would-veto lines keep being logged.

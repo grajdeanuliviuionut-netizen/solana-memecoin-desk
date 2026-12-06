@@ -21,6 +21,7 @@ function freshState() {
     watchlist: {},     // mint -> { mint, symbol, name, pool, firstSeen, lastSeen, sources }
     market: {},        // mint -> latest DexScreener snapshot
     history: {},       // mint -> [[ts, priceSol], ...] (own 1-min samples, last ~3 h)
+    liqHistory: {},    // mint -> [[ts, liquidityUsd], ...] (own samples, last ~90 min; rug shield + LIQ_SHOCK)
     rugcheckCache: {}, // mint -> { at, report }
     openTrades: [],
     closedTrades: [],
