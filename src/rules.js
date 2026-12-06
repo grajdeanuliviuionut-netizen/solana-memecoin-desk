@@ -281,14 +281,21 @@ function holderConcentration(report, cfg) {
     if (why) { if (excluded.length < 10 && nonPool.length < n) excluded.push({ address: h.address, pct: r2(pct(h)), why }); } else nonPool.push(h);
   }
   const without = nonPool.slice(0, n).reduce((a, h) => a + pct(h), 0);
-  return { raw, without, excluded, nonPoolCount: Math.min(nonPool.length, n), listed: holders.length };
+  let maxNonPool = 0; let maxNonPoolHolder = null;
+  for (const h of nonPool) {
+    const p = pct(h);
+    if (p > maxNonPool) { maxNonPool = p; maxNonPoolHolder = { address: h.address, owner: h.owner || null, pct: r2(p) }; }
+  }
+  return { raw, without, maxNonPool, maxNonPoolHolder, excluded, nonPoolCount: Math.min(nonPool.length, n), listed: holders.length };
 }
 
 function checkSafety(report, cfg) {
   if (!report || typeof report !== 'object') return { pass: false, reason: 'RugCheck report missing', numbers: {} };
   const hc = holderConcentration(report, cfg);
   const numbers = { mintAuthority: report.mintAuthority || null, freezeAuthority: report.freezeAuthority || null, rugged: Boolean(report.rugged),
-    top10RawPct: hc ? r2(hc.raw) : null, top10HolderPct: hc ? r2(hc.without) : null, poolsExcluded: hc ? hc.excluded : [],
+    top10RawPct: hc ? r2(hc.raw) : null, top10HolderPct: hc ? r2(hc.without) : null,
+    maxNonPoolHolderPct: hc ? r2(hc.maxNonPool) : null, maxNonPoolHolder: hc ? hc.maxNonPoolHolder : null,
+    poolsExcluded: hc ? hc.excluded : [],
     rugcheckScore: report.score_normalised ?? report.score ?? null };
   if (cfg.requireMintRevoked && report.mintAuthority) return { pass: false, reason: 'mint authority NOT revoked', numbers };
   if (cfg.requireFreezeRevoked && report.freezeAuthority) return { pass: false, reason: 'freeze authority NOT revoked', numbers };
@@ -405,6 +412,142 @@ function checkCost(buyInLamports, sellOutLamports, cfgCost, feeSolPerSwap) {
   return { pass: true, reason: `round trip ${r2(quoteRoundTripPct)}% (all-in with fees ${r2(allInPct)}%)`, numbers };
 }
 
+// ---------- 8b. Universal rug shield (every strategy) ----------
+function impactPct(quote) {
+  if (!quote || quote.priceImpactPct == null || quote.priceImpactPct === '') return null;
+  const n = Number(quote.priceImpactPct);
+  return Number.isFinite(n) ? n : null;
+}
+
+function recordLiqSample(hist, mint, now, liq, keepMs, gapMs) {
+  if (!hist || !mint || !isNum(liq) || liq < 0 || !isNum(now)) return null;
+  const arr = hist[mint] || (hist[mint] = []);
+  const gap = gapMs != null ? gapMs : 50 * 1000;
+  const last = arr[arr.length - 1];
+  if (!last || now - last[0] >= gap) arr.push([now, liq]);
+  else last[1] = liq;
+  const keep = keepMs != null ? keepMs : 90 * 60 * 1000;
+  while (arr.length && arr[0][0] < now - keep) arr.shift();
+  return arr;
+}
+
+// Liquidity drop over a lookback window. Needs a sample at least 0.7 * window old; otherwise null (no veto).
+function liqDropPct(arr, now, windowMs, currentLiq) {
+  if (!Array.isArray(arr) || !arr.length || !isNum(windowMs) || windowMs <= 0 || !isNum(currentLiq) || !isNum(now)) return null;
+  const minAge = windowMs * 0.7;
+  let then = null;
+  for (const row of arr) {
+    if (!row) continue;
+    const ts = row[0]; const liq = row[1];
+    if (!isNum(ts) || !isNum(liq) || liq <= 0) continue;
+    const age = now - ts;
+    if (age >= minAge) then = liq;
+  }
+  if (!isNum(then) || then <= 0) return null;
+  return (1 - currentLiq / then) * 100;
+}
+
+function poolAgeMinFrom(market, now, explicit) {
+  if (isNum(explicit)) return explicit;
+  if (market && isNum(market.pairCreatedAt) && isNum(now)) return (now - market.pairCreatedAt) / MIN;
+  return null;
+}
+
+function checkSellRoute(buyInLamports, sellOutLamports, quotes, shield, cfgCost, feeSolPerSwap) {
+  const cost = checkCost(buyInLamports, sellOutLamports, cfgCost, feeSolPerSwap);
+  const buyImp = impactPct(quotes && quotes.buy);
+  const sellImp = impactPct(quotes && quotes.sell);
+  const maxImp = shield && shield.maxPriceImpactPct;
+  const minRecover = shield && shield.minSellRecoverPct;
+  const numbers = Object.assign({}, cost.numbers, {
+    buyPriceImpactPct: buyImp == null ? null : r2(buyImp),
+    sellPriceImpactPct: sellImp == null ? null : r2(sellImp),
+    sellRecoverPct: isNum(buyInLamports) && buyInLamports > 0 && isNum(sellOutLamports) ? r2((sellOutLamports / buyInLamports) * 100) : null
+  });
+  if (!cost.pass) return { pass: false, reason: cost.reason, numbers };
+  const reasons = [];
+  if (isNum(maxImp) && buyImp != null && buyImp > maxImp) reasons.push(`buy price impact ${r2(buyImp)}% > ${maxImp}%`);
+  if (isNum(maxImp) && sellImp != null && sellImp > maxImp) reasons.push(`sell price impact ${r2(sellImp)}% > ${maxImp}%`);
+  if (isNum(minRecover) && numbers.sellRecoverPct != null && numbers.sellRecoverPct < minRecover) {
+    reasons.push(`sell recovers ${numbers.sellRecoverPct}% of size (< ${minRecover}%)`);
+  }
+  if (reasons.length) return { pass: false, reason: reasons.join('; '), numbers };
+  const extra = [];
+  if (buyImp != null) extra.push(`buy impact ${r2(buyImp)}%`);
+  if (sellImp != null) extra.push(`sell impact ${r2(sellImp)}%`);
+  return { pass: true, reason: extra.length ? `${cost.reason}; ${extra.join(', ')}` : cost.reason, numbers };
+}
+
+// Pre-buy rug shield for EVERY strategy. Sell-route checks are optional here (COST runs them with live quotes).
+function checkRugShield(input, cfg) {
+  const c = cfg || {};
+  const m = (input && input.market) || {};
+  const now = isNum(input && input.now) ? input.now : Date.now();
+  const reasons = [];
+  const ageMin = poolAgeMinFrom(m, now, input && input.poolAgeMin);
+  const ageDays = isNum(input && input.ageDays) ? input.ageDays : (isNum(ageMin) ? ageMin / (60 * 24) : null);
+  const liq = isNum(m.liquidityUsd) ? m.liquidityUsd : (input && input.liquidityUsd);
+  const h1 = isNum(m.h1) ? m.h1 : (input && input.h1);
+  const h6 = isNum(m.h6) ? m.h6 : (input && input.h6);
+  const hc = input && input.report ? holderConcentration(input.report, (input && input.safetyCfg) || { topHoldersCount: 10, holderListLength: 20, excludeKnownTypes: ['AMM', 'POOL', 'LIQUIDITY', 'EXCHANGE', 'CEX', 'DEX'] }) : null;
+  const drops = {};
+  const lookbacks = Array.isArray(c.liqDropLookbacksMs) && c.liqDropLookbacksMs.length ? c.liqDropLookbacksMs : [15 * 60 * 1000, 60 * 60 * 1000];
+  const hist = (input && (input.liqSamples || (input.liqHistory && input.mint && input.liqHistory[input.mint]) || input.liqHistory)) || [];
+  const samples = Array.isArray(hist) ? hist : [];
+  if (isNum(liq) && samples.length) {
+    for (const w of lookbacks) {
+      const d = liqDropPct(samples, now, w, liq);
+      drops[`${Math.round(w / 60000)}m`] = d == null ? null : r2(d);
+      if (isNum(d) && isNum(c.maxLiqDropPct) && d >= c.maxLiqDropPct) {
+        reasons.push(`liquidity down ${r2(d)}% over ~${Math.round(w / 60000)} min (>= ${c.maxLiqDropPct}%)`);
+      }
+    }
+  }
+  const numbers = {
+    liquidityUsd: isNum(liq) ? r2(liq) : null,
+    poolAgeMin: isNum(ageMin) ? r2(ageMin) : null,
+    ageDays: isNum(ageDays) ? r2(ageDays) : null,
+    h1: isNum(h1) ? r2(h1) : null,
+    h6: isNum(h6) ? r2(h6) : null,
+    maxNonPoolHolderPct: hc ? r2(hc.maxNonPool) : null,
+    maxNonPoolHolder: hc ? hc.maxNonPoolHolder : null,
+    liqDrops: drops
+  };
+  if (isNum(c.minLiquidityUsd) && isNum(liq) && liq < c.minLiquidityUsd) {
+    reasons.push(`liquidity $${Math.round(liq)} < $${c.minLiquidityUsd}`);
+  }
+  // Young pools (under 24 h) use the minute floor; older coins use the day floor.
+  if (isNum(ageMin) && ageMin < 24 * 60) {
+    if (isNum(c.minPoolAgeMin) && ageMin < c.minPoolAgeMin) reasons.push(`pool age ${r2(ageMin)} min < ${c.minPoolAgeMin} min`);
+  } else if (isNum(ageDays) && isNum(c.minAgeDays) && ageDays < c.minAgeDays) {
+    reasons.push(`age ${r2(ageDays)} d < ${c.minAgeDays} d`);
+  }
+  if (isNum(c.maxCollapsePct)) {
+    if (isNum(h1) && h1 <= -c.maxCollapsePct) reasons.push(`h1 ${r2(h1)}% collapsed (<= -${c.maxCollapsePct}%)`);
+    if (isNum(h6) && h6 <= -c.maxCollapsePct) reasons.push(`h6 ${r2(h6)}% collapsed (<= -${c.maxCollapsePct}%)`);
+  }
+  if (hc && isNum(c.maxSingleNonPoolHolderPct) && hc.maxNonPool > c.maxSingleNonPoolHolderPct) {
+    const who = hc.maxNonPoolHolder && hc.maxNonPoolHolder.address ? ` (${String(hc.maxNonPoolHolder.address).slice(0, 8)}…)` : '';
+    reasons.push(`single non-pool holder ${r2(hc.maxNonPool)}%${who} > ${c.maxSingleNonPoolHolderPct}%`);
+  }
+  if (reasons.length) return { pass: false, reason: reasons.join('; '), reasons, numbers };
+  return { pass: true, reason: 'rug shield ok', reasons, numbers };
+}
+
+function checkEmergencyExit(trade, market, now, cfg) {
+  const c = cfg || {};
+  const entryLiq = trade && trade.entry && trade.entry.liquidityUsd;
+  const nowLiq = market && market.liquidityUsd;
+  const numbers = { entryLiquidityUsd: isNum(entryLiq) ? r2(entryLiq) : null, liquidityUsd: isNum(nowLiq) ? r2(nowLiq) : null, dropPct: null };
+  if (!isNum(entryLiq) || entryLiq <= 0 || !isNum(nowLiq) || !isNum(c.emergencyLiqDropPct)) return { exit: false, reason: null, numbers };
+  const drop = (1 - nowLiq / entryLiq) * 100;
+  numbers.dropPct = r2(drop);
+  if (drop >= c.emergencyLiqDropPct) {
+    return { exit: true, reason: 'LIQ_SHOCK', note: `liquidity dropped ${r2(drop)}% from $${Math.round(entryLiq)} to $${Math.round(nowLiq)} (>= ${c.emergencyLiqDropPct}%)`, numbers };
+  }
+  return { exit: false, reason: null, numbers };
+}
+
 // ---------- After-cost P&L ----------
 function afterCostPnl(sellOutSol, sizeSol, feeSolPerSwap) {
   const pnlSol = sellOutSol - 2 * feeSolPerSwap - sizeSol;
@@ -446,5 +589,6 @@ module.exports = {
   priceNear, windowHigh, windowLow, coverageMin,
   checkUniverse, checkTrend, checkPullback, checkBounce, checkMomentum, checkHygiene, checkRiskLimits,
   checkSafety, slimRugcheckReport, holderConcentration, creatorHoldPct, extractFreshAudit, freshRugVetoesActive, checkFreshRugVetoes,
-  isRugExit, recordRugBan, normSymbol, checkCost, afterCostPnl, decideExit, chiefDecide, r2, r4
+  isRugExit, recordRugBan, normSymbol, checkCost, checkSellRoute, checkRugShield, checkEmergencyExit, recordLiqSample, liqDropPct, impactPct,
+  afterCostPnl, decideExit, chiefDecide, r2, r4
 };
