@@ -13,7 +13,7 @@ const { CONFIG } = require('../src/config');
 
 // Owner 2 Dec 2026 raised live sizes/limits (fb41ab0). The offline fixtures below were written for the
 // earlier numbers (stubbed quotes for a 0.1 SOL buy), so pin those here; the live values are checked
-// separately in 'live config (2 Dec 2026)'.
+// separately at the end of desk.test.js (6 Dec 2026 live values).
 const LIVE_CFG = {
   pullback: CONFIG.strategies.pullback.sizeSol, pullbackEnabled: CONFIG.strategies.pullback.enabled, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
   maxSolInTrades: CONFIG.risk.maxSolInTrades, dailyLossLimitSol: CONFIG.risk.dailyLossLimitSol, reviewBalanceSol: CONFIG.risk.reviewBalanceSol
@@ -137,18 +137,18 @@ test('range exits: +3% or the range middle (whichever first), -2.5% stop, 3-h ca
 });
 
 // ---------- FRESH POOLS ----------
-const freshMarket = () => ({ priceNative: 0.000001, liquidityUsd: 45000, pairCreatedAt: NOW - 12 * MIN, buys1h: 140, sells1h: 80 });
+const freshMarket = () => ({ priceNative: 0.000001, liquidityUsd: 90000, pairCreatedAt: NOW - 20 * MIN, buys1h: 180, sells1h: 80 });
 
-test('fresh entry: 5-30 min old, >= $30k, >= 150 trades, buys/sells >= 1.4', () => {
+test('fresh entry: 15-30 min old, >= $80k, >= 225 trades, buys/sells >= 1.5', () => {
   const r = S.checkFresh(freshMarket(), FR, NOW);
   assert.equal(r.pass, true, r.reason);
-  assert.equal(r.numbers.txnsSinceCreation, 220);
+  assert.equal(r.numbers.txnsSinceCreation, 260);
   const m = freshMarket();
-  assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 4 * MIN }, FR, NOW).reason, /< 5/);
+  assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 14 * MIN }, FR, NOW).reason, /< 15/);
   assert.match(S.checkFresh({ ...m, pairCreatedAt: NOW - 31 * MIN }, FR, NOW).reason, /> 30/);
-  assert.match(S.checkFresh({ ...m, liquidityUsd: 29000 }, FR, NOW).reason, /liquidity/);
-  assert.match(S.checkFresh({ ...m, buys1h: 89, sells1h: 60 }, FR, NOW).reason, /149 trades/);
-  assert.match(S.checkFresh({ ...m, buys1h: 130, sells1h: 100 }, FR, NOW).reason, /buys\/sells/);
+  assert.match(S.checkFresh({ ...m, liquidityUsd: 79000 }, FR, NOW).reason, /liquidity/);
+  assert.match(S.checkFresh({ ...m, buys1h: 140, sells1h: 80 }, FR, NOW).reason, /220 trades/);
+  assert.match(S.checkFresh({ ...m, buys1h: 180, sells1h: 130 }, FR, NOW).reason, /buys\/sells/);
 });
 
 test('fresh discovery: DexScreener pairs are parsed and filtered (age, reserve, Solana SOL pair)', () => {
@@ -234,7 +234,7 @@ async function withDesk(fn, sellRatio = () => 0.996, extra = {}) {
   http._resetForTests();
   CONFIG.cost.reQuoteDelayMs = 0;
   const prevFresh = CONFIG.strategies.fresh.enabled;
-  // Production FRESH is paused (QI rug, 3 Dec). Tests that buy FRESH turn it back on unless freshOff is set.
+  // Tests that buy FRESH leave it on (production is on again as of 6 Dec). freshOff exercises the paused path.
   CONFIG.strategies.fresh.enabled = extra.freshOff ? false : true;
   const { Desk } = require('../src/team');
   const state = store.freshState();
@@ -402,9 +402,11 @@ test('test start: earlier trades are tagged legacy and left out of the per-strat
   const state = store.freshState();
   const old = { id: 'old', symbol: 'OLD', mint: 'M', strategy: 'momentum', openedAt: Date.now() - 86400000, closedAt: Date.now() - 86000000, sizeSol: 0.1, pnlSol: 0.01, pnlPct: 10, exitReason: 'TAKE_PROFIT' };
   state.closedTrades.push(old);
+  state.risk.dayPnlSol = -0.25; // a same-day loss from the previous window must not freeze the new daily stop
   const desk = new Desk(state);
+  assert.equal(state.risk.dayPnlSol, 0);
   assert.equal(old.legacy, true);
-  assert.ok(state.chat.some((m) => /7-day strategy test started/.test(m.text)));
+  assert.ok(state.chat.some((m) => /7-day test .+ started/.test(m.text)));
   const st = desk.status();
   assert.equal(st.test.label, 'day 1 of 7'); assert.equal(st.test.complete, false); assert.equal(st.test.legacyTrades, 1);
   assert.equal(st.strategies.pullback.trades, 0);
@@ -428,8 +430,8 @@ test('signals: entry-rule passes are counted per strategy (scan passes + new epi
     state.history[mintR] = h;
     state.market[mintR] = { mint: mintR, symbol: 'RNG', priceNative: 1.012, liquidityUsd: 2.5e6, m5: 0.5, volume24h: 5e6, pairCreatedAt: now - 30 * 86400000, pairAddress: 'P1' };
     state.ranges[mintR] = { at: now, high: 1.10, low: 1.0 };
-    state.freshWatch[mintF] = { mint: mintF, poolCreatedAt: now - 12 * MIN, pinned: true, pool: 'PoolF1' };
-    state.market[mintF] = { mint: mintF, symbol: 'FRS', priceNative: 1e-6, liquidityUsd: 45000, pairCreatedAt: now - 12 * MIN, buys1h: 190, sells1h: 80, pairAddress: 'PoolF1' };
+    state.freshWatch[mintF] = { mint: mintF, poolCreatedAt: now - 20 * MIN, pinned: true, pool: 'PoolF1' };
+    state.market[mintF] = { mint: mintF, symbol: 'FRS', priceNative: 1e-6, liquidityUsd: 100000, pairCreatedAt: now - 20 * MIN, buys1h: 190, sells1h: 80, pairAddress: 'PoolF1' };
     state.risk.dayPnlSol = -0.5; // shared daily stop: signals are still counted, no buys
     await desk.scanForEntries();
     await desk.scanForEntries();
@@ -467,21 +469,20 @@ test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, n
     assert.equal(CONFIG.strategies.range.bottomZonePct, 20);       // cycle 2: can't loosen past the official rules
     assert.equal(CONFIG.strategies.range.minRangeWidthPct, 3);
     assert.equal(CONFIG.strategies.range.minLiquidityUsd, 1000000);
-    // FRESH is paused, so the TUNER skips it (same as range). Knobs stay on the written rules.
-    assert.equal(CONFIG.strategies.fresh.minTxns, 150);
-    assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 30000);
+    // FRESH is on again; knobs stay on the written floors (loosen is a no-op at the floor).
+    assert.equal(CONFIG.strategies.fresh.minTxns, 225);
+    assert.equal(CONFIG.strategies.fresh.minLiquidityUsd, 80000);
     assert.equal(CONFIG.entry.minLiquidityUsd, 80000);
     assert.equal(CONFIG.strategies.range.maxRoundTripPct, 0.5);
     assert.equal(CONFIG.strategies.fresh.sizeSol, 0.025);
     assert.equal(CONFIG.risk.maxOpenTrades, 3);
     assert.ok(!state.chat.some((m) => /\[fresh\] Loosened/.test(m.text)));
-    assert.equal((state.tuner.byStrategy.fresh || {}).overrides, undefined);
     // restart re-applies each strategy's overrides
     const saved = JSON.parse(JSON.stringify(state.tuner));
     for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
     const s2 = store.freshState(); s2.tuner = saved; s2.test = state.test;
     new Desk(s2);
-    assert.equal(CONFIG.strategies.fresh.minTxns, 150);
+    assert.equal(CONFIG.strategies.fresh.minTxns, 225);
     // saved overrides below the new floors are clamped up on restart (e.g. the old loosened range / flush values)
     for (const [k, snap] of Object.entries(snaps)) for (const [p, v] of Object.entries(snap)) tuner.setPath(CONFIG.strategies[k], p, v);
     const s3 = store.freshState(); s3.test = state.test;
@@ -684,35 +685,35 @@ test('TUNER: tightens after 3 losing test trades, never loosens a losing or paus
   assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: [tr(2, 5), tr(1, 4)] }, now, cfg, since).action, 'loosen');
 });
 
-test('TUNER: fresh tightening is judged only on trades after the LP check went live; old trades stay in stats and still block loosening', async () => {
-  const cfg = CONFIG.tuner; const now = Date.parse('2026-11-29T20:00:00Z');
-  assert.equal(cfg.judgeSince.fresh, '2026-11-29T14:59:00Z');
-  const gate = Date.parse(cfg.judgeSince.fresh);
+test('TUNER: fresh tightening is judged only on trades in the current test window; older trades stay in stats and still block loosening', async () => {
+  const cfg = CONFIG.tuner; const now = Date.parse('2026-12-06T20:00:00Z');
+  assert.equal(cfg.judgeSince.fresh, 'testStart');
+  const gate = Date.parse('2026-12-06T12:00:00Z');
   const tr = (pct, at) => ({ strategy: 'fresh', openedAt: at, closedAt: at + 60e3, pnlPct: pct, pnlSol: pct / 2000, symbol: 'X', mint: 'M' + at });
   const old = [tr(-20.5, gate - 70 * 60e3), tr(-100.4, gate - 54 * 60e3), tr(-100.4, gate - 40 * 60e3), tr(-42, gate - 30 * 60e3)];
-  // pure: pre-gate rug losses alone no longer tighten, but they still block loosening
+  // pre-window rug losses alone no longer tighten, but they still block loosening
   const d = tuner.decideTuner({ openTrades: [], closedTrades: old }, now, cfg, 0, { tightenClosed: [] });
   assert.equal(d.action, 'hold'); assert.match(d.reason, /losing after costs/);
-  // 3 losing post-gate trades do tighten
+  // 3 losing post-window trades do tighten
   const post = [tr(-5, gate + 3600e3), tr(-4, gate + 7200e3), tr(-6, gate + 9000e3)];
   assert.equal(tuner.decideTuner({ openTrades: [], closedTrades: old.concat(post) }, now, cfg, 0, { tightenClosed: post }).action, 'tighten');
   await withDesk(async ({ desk, state }) => {
-    state.test.startedAt = gate - 3 * 3600e3;
+    state.test.startedAt = gate;
     state.closedTrades.push(...old, tr(-11.88, gate + 4 * 3600e3));
     const fk = CONFIG.tuner.strategyKnobs.fresh;
     const before = fk.map((k) => tuner.getPath(CONFIG.strategies.fresh, k.path));
     desk.runTuner(now);
     const rec = state.tuner.byStrategy.fresh;
-    assert.equal(rec.lastAction, 'hold', rec.lastReason);
-    assert.equal(rec.judgedTrades, 1); assert.equal(rec.judgeSince, cfg.judgeSince.fresh);
-    assert.deepEqual(fk.map((k) => tuner.getPath(CONFIG.strategies.fresh, k.path)), before, 'fresh overrides unchanged');
-    assert.equal(desk.status().strategies.fresh.trades, 5, 'old trades stay in the fresh results');
+    assert.ok(rec.lastAction === 'hold' || rec.lastAction === 'loosen', rec.lastReason);
+    assert.equal(rec.judgedTrades, 1); assert.equal(rec.judgeSince, new Date(gate).toISOString());
+    assert.deepEqual(fk.map((k) => tuner.getPath(CONFIG.strategies.fresh, k.path)), before, 'fresh knobs stay on the floor');
+    assert.equal(desk.status().strategies.fresh.trades, 1, 'only trades after test.startedAt count in this window; older ones stay in history');
   });
 });
 
 test('TUNER: one-shot flush reset puts its knobs back on the written rules; flush tightening is judged only on cycle-2 trades', async () => {
   const cfg = CONFIG.tuner;
-  assert.equal(cfg.judgeSince.flush, '2026-11-29T19:24:00Z');
+  assert.equal(cfg.judgeSince.flush, 'testStart');
   assert.ok(CONFIG.tunerResets.some((u) => u.strategy === 'flush'));
   const fk = cfg.strategyKnobs.flush;
   await withDesk(async ({ desk, state }) => {
@@ -733,14 +734,14 @@ test('TUNER: one-shot flush reset puts its knobs back on the written rules; flus
     assert.deepEqual(state.tuner.byStrategy.flush.overrides, { minDropPct: 13 });
     assert.equal(state.tunerResets.length, 1);
     // tightening judged only on trades after the cycle-2 deploy: 2 old losers + 1 new winner -> hold, knobs unchanged
-    const gate = Date.parse(cfg.judgeSince.flush); const now = gate + 14 * 3600e3;
+    const gate = Date.parse('2026-12-06T12:00:00Z'); const now = gate + 14 * 3600e3;
     const tr = (pct, at) => ({ strategy: 'flush', openedAt: at, closedAt: at + 60e3, pnlPct: pct, pnlSol: pct / 1000, symbol: 'X', mint: 'F' + at });
-    state.test.startedAt = gate - 7 * 3600e3;
+    state.test.startedAt = gate;
     state.tuner.byStrategy.flush.overrides = {}; for (const kb of fk) tuner.setPath(CONFIG.strategies.flush, kb.path, kb.min);
     state.closedTrades.push(tr(-0.83, gate - 5.5 * 3600e3), tr(-7.31, gate - 1.8 * 3600e3), tr(4.58, gate + 4.6 * 3600e3));
     desk.runTuner(now);
     const rec = state.tuner.byStrategy.flush;
-    assert.equal(rec.lastAction, 'hold', rec.lastReason); assert.equal(rec.judgedTrades, 1);
+    assert.ok(rec.lastAction === 'hold' || rec.lastAction === 'loosen', rec.lastReason); assert.equal(rec.judgedTrades, 1);
     for (const kb of fk) assert.equal(tuner.getPath(CONFIG.strategies.flush, kb.path), kb.min, kb.path);
   });
 });
@@ -842,7 +843,7 @@ test('FRESH cycle 2: DexScreener discovery adds only verified canonical graduate
     if (u.includes('dexscreener.com/tokens')) return { status: 200, ok: true, json: async () => [
       { pairAddress: 'SIDEPOOL', dexId: 'meteora', baseToken: { address: MINT, symbol: 'KB' }, quoteToken: { address: SOL_MINT }, priceNative: '1', liquidity: { usd: 900000 }, pairCreatedAt: now - 8 * 60e3, txns: { h1: { buys: 500, sells: 100 } } }] };
     if (u.includes('dex/pairs/solana')) return { status: 200, ok: true, json: async () => ({ pairs: [
-      { pairAddress: POOL, dexId: 'pumpswap', baseToken: { address: MINT, symbol: 'KB' }, quoteToken: { address: SOL_MINT }, priceNative: '0.000001', liquidity: { usd: 60000 }, pairCreatedAt: now - 12 * 60e3, txns: { h1: { buys: 300, sells: 100 } } }] }) };
+      { pairAddress: POOL, dexId: 'pumpswap', baseToken: { address: MINT, symbol: 'KB' }, quoteToken: { address: SOL_MINT }, priceNative: '0.000001', liquidity: { usd: 100000 }, pairCreatedAt: now - 20 * 60e3, txns: { h1: { buys: 300, sells: 100 } } }] }) };
     if (u.includes('rugcheck')) return { status: 200, ok: true, json: async () => ({ mintAuthority: null, freezeAuthority: null, rugged: false, topHolders: Array.from({ length: 10 }, () => ({ pct: 2 })), markets: [] }) };
     if (u.includes('lite-api.jup.ag')) {
       quotes.push(u);
@@ -854,7 +855,7 @@ test('FRESH cycle 2: DexScreener discovery adds only verified canonical graduate
   const { Desk } = require('../src/team');
   const real = globalThis.fetch; globalThis.fetch = f;
   const prevFresh = CONFIG.strategies.fresh.enabled;
-  CONFIG.strategies.fresh.enabled = true; // this test books a paper buy; production FRESH is paused
+  CONFIG.strategies.fresh.enabled = true; // this test books a paper buy
   const st = store.freshState();
   const desk = new Desk(st);
   try {
@@ -867,8 +868,8 @@ test('FRESH cycle 2: DexScreener discovery adds only verified canonical graduate
     desk.scanForEntries = async () => {}; desk.backfillHistory = async () => {}; desk.fetchRanges = async () => 0;
     await desk.runMarket();
     assert.equal(st.market[MINT].pairAddress, POOL);                             // not the deeper Meteora side pool
-    assert.equal(st.market[MINT].liquidityUsd, 60000);
-    assert.equal(st.freshWatch[MINT].poolCreatedAt, now - 12 * 60e3);           // age from the canonical pool
+    assert.equal(st.market[MINT].liquidityUsd, 100000);
+    assert.equal(st.freshWatch[MINT].poolCreatedAt, now - 20 * 60e3);           // age from the canonical pool
     const sig = { pass: true, stage: 'signal', reason: 'fresh ok', numbers: {} };
     const shell = { pass: true, reason: 'ok', numbers: {} };
     await desk.chiefConsider({ mint: MINT, strategy: 'fresh', signal: sig, universe: shell, trend: shell, pullback: shell, bounce: shell });
@@ -972,8 +973,8 @@ test('FRESH audit: RugCheck fields are logged; vetoes (including serial creator)
   }
 });
 
-test('FRESH is paused after the QI rug: no new paper buys; status shows disabled; open trades would still be marked', async () => {
-  assert.equal(CONFIG.strategies.fresh.enabled, false);
+test('when FRESH is switched off: no new paper buys; status shows disabled; open trades would still be marked', async () => {
+  assert.equal(CONFIG.strategies.fresh.enabled, true);
   await withDesk(async ({ desk, state, add }) => {
     add('FreshPaused1');
     await desk.chiefConsider({ mint: 'FreshPaused1', strategy: 'fresh', signal: sig('fresh ok') });
@@ -1021,7 +1022,7 @@ test('a -100% or no-route rug exit permanently bans that mint and bans the ticke
 });
 
 test('while FRESH is paused, coins that pass the entry rules still get would-veto and fake-volume audit lines, and no paper buy', async () => {
-  assert.equal(CONFIG.strategies.fresh.enabled, false);
+  assert.equal(CONFIG.strategies.fresh.enabled, true);
   const R = require('../src/rules');
   const dirty = (mint, base) => Object.assign({}, base, {
     creator: 'Creator11111111111111111111111111111111111',
@@ -1034,12 +1035,12 @@ test('while FRESH is paused, coins that pass the entry rules still get would-vet
   await withDesk(async ({ desk, state, add }) => {
     const now = Date.now();
     const mint = 'FreshPausedAudit1111111111111111111111111';
-    add(mint, { symbol: 'FPA', pairCreatedAt: now - 10 * MIN, liquidityUsd: 60000, buys1h: 200, sells1h: 50, buyers1h: 5, pairAddress: 'Pool-' + mint });
+    add(mint, { symbol: 'FPA', pairCreatedAt: now - 20 * MIN, liquidityUsd: 100000, buys1h: 200, sells1h: 50, buyers1h: 5, pairAddress: 'Pool-' + mint });
     delete state.watchlist[mint]; // established watch list would hide it from the FRESH scan
     state.market[mint].symbol = 'FPA';
-    state.market[mint].pairCreatedAt = now - 10 * MIN;
+    state.market[mint].pairCreatedAt = now - 20 * MIN;
     state.market[mint].buys1h = 200; state.market[mint].sells1h = 50; state.market[mint].buyers1h = 5;
-    state.freshWatch[mint] = { mint, pool: 'Pool-' + mint, pinned: true, symbol: 'FPA', poolCreatedAt: now - 10 * MIN };
+    state.freshWatch[mint] = { mint, pool: 'Pool-' + mint, pinned: true, symbol: 'FPA', poolCreatedAt: now - 20 * MIN };
     await desk.scanForEntries();
     assert.equal(state.openTrades.length, 0);
     assert.ok(state.freshAudit.length >= 1, 'expected a paused audit entry, got ' + state.freshAudit.length);

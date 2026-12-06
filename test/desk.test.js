@@ -10,9 +10,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CONFIG } = require('../src/config');
 
-// Owner 2 Dec 2026 raised live sizes/limits (fb41ab0). The offline fixtures below were written for the
-// earlier numbers (stubbed quotes for a 0.1 SOL buy), so pin those here; the live values are checked
-// separately in 'live config (2 Dec 2026)'.
+// Live sizes/limits (6 Dec 2026 rug-shield overhaul) are snapshotted in LIVE_CFG and checked at the
+// end. The offline fixtures below were written for earlier numbers (stubbed quotes for a 0.1 SOL buy),
+// so those are pinned here for the duration of the file.
 const LIVE_CFG = {
   pullback: CONFIG.strategies.pullback.sizeSol, pullbackEnabled: CONFIG.strategies.pullback.enabled, flush: CONFIG.strategies.flush.sizeSol, fresh: CONFIG.strategies.fresh.sizeSol,
   maxSolInTrades: CONFIG.risk.maxSolInTrades, dailyLossLimitSol: CONFIG.risk.dailyLossLimitSol, reviewBalanceSol: CONFIG.risk.reviewBalanceSol
@@ -676,11 +676,14 @@ test('TUNER agent writes old → new in the team chat and reapplies overrides on
   const store = require('../src/store');
   const { Desk } = require('../src/team');
   const snap = tuner.snapshot(CONFIG.entry, CONFIG.tuner.knobs);
+  const prevPb = CONFIG.strategies.pullback.enabled;
   try {
     const state = store.freshState();
+    CONFIG.strategies.pullback.enabled = true; // live pullback is paused; this test exercises the TUNER chat
     CONFIG.entry.minLiquidityUsd = 100000; // above the floor, so there is room to loosen
     const beforeLiq = CONFIG.entry.minLiquidityUsd;
     const desk = new Desk(state);
+    if (!state.test.strategies.includes('pullback')) state.test.strategies = state.test.strategies.concat('pullback');
     desk.runTuner(state.test.startedAt + 4 * 60 * MIN); // no buys in the 4 h since the test started → loosen
     assert.ok(state.chat.some((m) => m.from === 'TUNER' && /Loosened one step/.test(m.text) && /minLiquidityUsd/.test(m.text) && /→/.test(m.text)));
     assert.ok(CONFIG.entry.minLiquidityUsd < beforeLiq);
@@ -695,6 +698,7 @@ test('TUNER agent writes old → new in the team chat and reapplies overrides on
     assert.equal(CONFIG.entry.minLiquidityUsd, saved.minLiquidityUsd);
     assert.equal(desk2.status().config.entry.minLiquidityUsd, saved.minLiquidityUsd);
   } finally {
+    CONFIG.strategies.pullback.enabled = prevPb;
     restoreEntry(snap);
   }
 });
@@ -814,7 +818,14 @@ test('liquid coins stay on the watch list while they are still priced (not dropp
 });
 
 
-test('live config (2 Dec 2026): bigger paper sizes and limits set by the owner', () => {
-  assert.deepEqual(LIVE_CFG, { pullback: 0.25, pullbackEnabled: false, flush: 0.25, fresh: 0.05, maxSolInTrades: 0.75, dailyLossLimitSol: -0.5, reviewBalanceSol: 1.0 });
+test('live config (6 Dec 2026): rug-shield overhaul sizes and limits', () => {
+  assert.deepEqual(LIVE_CFG, { pullback: 0.05, pullbackEnabled: false, flush: 0.05, fresh: 0.05, maxSolInTrades: 0.15, dailyLossLimitSol: -0.15, reviewBalanceSol: 1.0 });
   assert.equal(CONFIG.risk.maxOpenTrades, 3);
+  assert.equal(CONFIG.strategies.fresh.enabled, true);
+  assert.equal(CONFIG.strategies.flush.minAgeDays, 3);
+  assert.equal(CONFIG.shield.maxSingleNonPoolHolderPct, 20);
+  assert.equal(CONFIG.shield.maxCollapsePct, 30);
+  assert.equal(CONFIG.shield.minLiquidityUsd, 80000);
+  assert.equal(CONFIG.shield.emergencyLiqDropPct, 40);
+  assert.equal(CONFIG.test.id, 'rug-shield-2026-12-06');
 });
