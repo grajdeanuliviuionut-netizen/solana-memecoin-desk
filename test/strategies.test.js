@@ -66,6 +66,16 @@ test('flush entry: each rule is enforced (age, liquidity, drop, heavy volume, bu
   assert.match(S.checkFlush({ ...m, priceNative: 0.93 }, h, F, NOW).reason, /rebound already happened/);
 });
 
+test('flush entry: a collapse bigger than maxDropPct (ACR -70.9% in 60 min) is not a flush', () => {
+  const h = flushHistory(); const m = flushMarket();
+  assert.equal(F.maxDropPct, 30);
+  const r = S.checkFlush({ ...m, h1: -70.9 }, h, F, NOW);
+  assert.equal(r.pass, false);
+  assert.match(r.reason, /collapse/);
+  assert.equal(r.stage, 'setup');
+  assert.equal(S.checkFlush({ ...m, h1: -29 }, h, F, NOW).pass, true); // a deep but normal flush still passes
+});
+
 test('flush exits: +5% take profit, -4% stop, profit lock, out at 30 min if not up, 60-min cap', () => {
   const t = (heldMin, extra = {}) => ({ openedAt: NOW - heldMin * MIN, quoteFailures: 0, ...extra });
   assert.equal(S.decideExitFlush(t(5), 5, F, NOW, 6).reason, 'TAKE_PROFIT');

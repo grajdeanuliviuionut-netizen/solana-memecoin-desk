@@ -317,6 +317,8 @@ const CONFIG = {
       minAgeDays: 2,
       minLiquidityUsd: 100000,
       minDropPct: 12,             // high -> later low inside the last 60 min (own 1-min samples), or DexScreener h1 <= -12%
+      maxDropPct: 30,             // 6 Dec 2026 (Lucy): skip drops > 30% in 60 min. All 11 earlier flush buys were -12% to -19%;
+                                  // ACR (-70.9% in 60 min, 2.4-day-old pool) went to -100% 9 min after the buy (-0.2502 SOL).
       dropWindowMin: 60,
       minHistoryMin: 30,          // need >= 30 min of samples in the window to measure the drop from history
       // "Heavy volume": the last hour traded at least 2x the average hourly volume of the last 24 h

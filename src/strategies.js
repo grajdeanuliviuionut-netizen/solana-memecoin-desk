@@ -58,6 +58,8 @@ function checkFlush(m, history, cfg, now) {
     volume1hUsd: r2(m.volume1h), avgHourVolUsd: r2(avgHourVol), volumeMultiple: r2(volMult),
     buys5m: m.buys5m, sells5m: m.sells5m, buySellRatio5m: showRatio(ratio), aboveLowPct: r2(aboveLowPct) });
   if (dropPct < cfg.minDropPct) return { pass: false, stage: 'setup', reason: `drop ${r2(dropPct)}% in ${cfg.dropWindowMin} min < ${cfg.minDropPct}%`, numbers };
+  // A drop far bigger than a flush (ACR, 6 Dec: -70.9% in 60 min, then -100%) is a collapse or rug, not a dip to buy.
+  if (isNum(cfg.maxDropPct) && dropPct > cfg.maxDropPct) return { pass: false, stage: 'setup', reason: `drop ${r2(dropPct)}% in ${cfg.dropWindowMin} min > ${cfg.maxDropPct}% (a collapse, not a flush)`, numbers };
   if (!isNum(volMult)) return { pass: false, stage: 'setup', reason: 'volume missing', numbers };
   if (volMult < cfg.heavyVolumeMultiple) return { pass: false, stage: 'setup', reason: `1h volume ${r2(volMult)}x the 24h hourly average (< ${cfg.heavyVolumeMultiple}x)`, numbers };
   if (ratio === null) return { pass: false, stage: 'trigger', reason: '5-min txns missing', numbers };
