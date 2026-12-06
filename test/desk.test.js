@@ -727,8 +727,8 @@ test('fetch helper: waitOnBackoff waits out the 429 back-off and retries once', 
   }
 });
 
-test('discovery uses DexScreener lists and waits out a GeckoTerminal trending back-off; fresh scout is every 4 min; range does not wait', async () => {
-  assert.equal(CONFIG.schedule.freshDiscoveryEveryMs, 4 * 60 * 1000);
+test('discovery uses DexScreener lists and waits out a GeckoTerminal trending back-off; fresh scout is every 2 min; range does not wait', async () => {
+  assert.equal(CONFIG.schedule.freshDiscoveryEveryMs, 2 * 60 * 1000);
   assert.equal(CONFIG.discovery.poolsPages, 0);
   assert.ok(CONFIG.http.hostGapMs['api.dexscreener.com'] >= 300); // under 200 calls/min
   http._resetForTests();

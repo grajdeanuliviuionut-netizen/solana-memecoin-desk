@@ -24,7 +24,7 @@ const CONFIG = {
     reviewCheckEveryMs: 60 * 1000,    // how often we check whether the UTC day rolled over
     tunerEveryMs: 60 * 60 * 1000,     // TUNER: review entry knobs once an hour
     maxCandidatesPerScan: 8,          // CHIEF looks at most at 8 candidates per scan (signals are still all counted)
-    freshDiscoveryEveryMs: 4 * 60 * 1000 // FRESH scout: DexScreener profiles, boosts and a short search, every 4 min
+    freshDiscoveryEveryMs: 2 * 60 * 1000 // FRESH scout: DexScreener lists + one GT 5-min page, every 2 min (was 4; GT answers 429 about half the time from Railway, more tries = more pages read; GT cap is 30/min, we make 30/h)
   },
 
   http: {
@@ -368,15 +368,17 @@ const CONFIG = {
       // NEW 6 Dec 2026 (t43u, evening). Volume-spike breakout on established coins, held with a trailing stop (not a fixed target).
       // Why: pullback and flush (buy dips, take small fixed profits) lose ~0.4–1% per trade after the 0.8% round-trip cost
       // (0.4% of it is the 2 x 0.0001 SOL paper network fee at 0.05 SOL) in the live window AND in a 10-day, 31-coin candle
-      // backtest. Same data, buying breakouts: 5-min volume >= 3x average -> -0.1%/trade, >= 4x -> 0.0%, >= 6x -> +0.74%
-      // (105 trades, 3/day, both halves positive, win rate 39%, median -1.5%). CAUTION: one coin (+103%) supplies most of the
-      // profit; without it the average is about -0.25%; the coins were picked by TODAY's liquidity (survivor bias). So this is
-      // an experiment at the smallest normal size, judged only on the new window, not a proven edge.
+      // backtest (35 coins). Same data, buying breakouts above the 2-h high on a 5-min volume spike, trailing exit, h24 >= 0:
+      // >= 3x -> -0.15%/trade, >= 4x -> -0.01%, >= 5x -> +0.38% (160 trades, 4/day), >= 6x -> +0.72% (132 trades, 3.3/day),
+      // >= 8x -> +0.98% (102 trades). Win rate 36-42%, median -1.4%, both halves positive from 5x up. CAUTION: the profit is
+      // a right tail: without the best 3 coins (CLAUDIA +103% trade, XFEE, swarms) every threshold is -0.45% to -0.8%; and the
+      // coins were picked by TODAY's liquidity (survivor bias). So this is an experiment at the normal 0.05 SOL size,
+      // judged only on the new window, not a proven edge. 5x chosen over 6x for ~20% more trades at nearly the same result.
       enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 5, lossStreakPauseHours: 2, // win rate ~39%: 3 losses in a row is normal, so the pause needs 5
       minLiquidityUsd: 250000, maxLiquidityUsd: null, minAgeDays: 5,
       minH24Pct: 0, maxH24Pct: 60,    // 24 h trend not negative; not already a vertical pump
       highWindowMin: 120, minHistoryMin: 45, breakMarginPct: 0.3, // price >= 0.3% above the highest own sample of the last 2 h (excluding the last 5 min)
-      volMultiple: 6,                 // last-5-min volume >= 6x the 24 h average 5-min volume (DexScreener volume.m5 vs volume.h24 / 288)
+      volMultiple: 5,                 // last-5-min volume >= 5x the 24 h average 5-min volume (DexScreener volume.m5 vs volume.h24 / 288)
       stopLossPct: -3,
       lockArmPct: 3, trailPoints: 2.5, // once +3% was reached, sell if P&L falls 2.5 points below its peak (also switches to 10 s quotes)
       maxHoldMin: 180
@@ -438,8 +440,8 @@ const CONFIG = {
         { url: 'https://api.dexscreener.com/token-boosts/top/v1', source: 'ds-boosts-top' }
       ],
       freshSearch: ['pump'],
-      // One GeckoTerminal 5-min trending page per scout run (every 4 min; pages rotate 1..4 => each page every 16 min,
-      // 15 calls/h vs a 30/min cap). Non-blocking: a 429 or error only skips that page (host backs off 60 s).
+      // One GeckoTerminal 5-min trending page per scout run (every 2 min; pages rotate 1..4 => each page every 8 min,
+      // 30 calls/h vs a 30/min cap). Non-blocking: a 429 or error only skips that page (host backs off 60 s).
       freshGtEnabled: true,
       freshGtUrls: [
         'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1&duration=5m',

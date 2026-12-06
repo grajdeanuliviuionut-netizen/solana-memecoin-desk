@@ -18,7 +18,7 @@ const MIN = 60 * 1000;
 
 const ROSTER = {
   CHIEF:       { title: 'Chief', job: 'Receives every report, has the final say on each buy (only if every required agent approved). Optional AI second opinion that can only block.' },
-  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min discovers Solana coins from DexScreener (token profiles, boosts and search), keeps a watch list of up to 300 base-token mints, drops coins unseen for 6 h. Every 4 min reads DexScreener profiles, boosts and a short search for the FRESH watch list (still runs while FRESH buying is paused). Per-coin prices come from DexScreener. GeckoTerminal is not used for discovery; its hourly candles are a non-blocking RANGE fallback only, and RANGE is paused.' },
+  SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min discovers Solana coins from DexScreener (token profiles, boosts and search), keeps a watch list of up to 300 base-token mints, drops coins unseen for 6 h. Discovery adds venue-name searches (raydium, meteora, orca, pumpswap...) for established coins. Every 2 min it reads DexScreener profiles, boosts, a short search and ONE GeckoTerminal 5-min trending page (pages rotate; a 429 only skips that page) for the FRESH watch list, resolving every mint-only profile row (still runs while FRESH buying is paused). Per-coin prices come from DexScreener. GeckoTerminal hourly candles are a non-blocking RANGE fallback only, and RANGE is paused.' },
   MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
   TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
   BOUNCE:      { title: 'Setup Detector', job: 'Runs the four test strategies on every coin: pullback (4-16% pullback with a bounce), flush rebound, big-coin range and fresh pools. Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
@@ -27,7 +27,7 @@ const ROSTER = {
   COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for the strategy\'s size then a sell quote for those tokens, right before the paper buy; vetoes if the round trip exceeds the strategy cap or if price impact is above the shield limit.' },
   EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks open trades (15 s default, 10 s once a trade is at or past +2.5%), applies after-cost exits including an emergency sell if liquidity drops sharply, books paper sells.' },
   PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG itself.' },
-  TUNER:       { title: 'Tuner', job: 'Once an hour, per strategy: loosens that strategy\'s entry knobs one step if it has had no paper buy in 3 hours, or tightens one step if its last 10 closed trades average below 0% after costs. Each strategy has its own steps, floors and ceilings. Never touches risk, safety, cost caps, trade size or paper mode.' }
+  TUNER:       { title: 'Tuner', job: 'Once an hour, per strategy: loosens that strategy\'s entry knobs one step if it has had no paper buy in 3 hours, and, since 6 Dec 2026 (t43u), never tightens (every ceiling is the written rule). Each strategy has its own steps and floors. Never touches risk, safety, cost caps, trade size or paper mode.' }
 };
 const REQUIRED_FOR_BUY = ['TREND', 'BOUNCE', 'RISK', 'SAFETY', 'COST'];
 
@@ -284,7 +284,7 @@ class Desk {
   }
 
   // ---------- SCOUT: fresh pools (FRESH strategy) ----------
-  // DexScreener profiles, boosts and a short search every 4 min. Scout even while FRESH is paused
+  // DexScreener lists, a short search and one GT 5-min page every 2 min. Scout even while FRESH is paused
   // so the watchlist stays warm and would-veto audit lines keep being logged; new buys stay off.
   async runFreshDiscovery(now = Date.now()) {
     const fc = CONFIG.strategies.fresh;
