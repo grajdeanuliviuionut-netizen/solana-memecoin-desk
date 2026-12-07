@@ -211,6 +211,14 @@ const CONFIG = {
   // Universal pre-buy rug shield + in-trade liquidity shock exit. Applies to EVERY strategy, on top of
   // that strategy's own entry rules. 6 Dec 2026 (t33u): 97% of the 7-day test loss was five rugs /
   // dead-quote exits (QI#1, ACR, NVIDIA, 黑马币, RUNNER). Normal trades were about flat after costs.
+  // QUOTE GUARD (7 Dec 2026, t45u). Before any paper exit (stop, trail, time, LIQ_SHOCK) the Jupiter sell quote is compared with the
+  // value the DexScreener pair price implies for the tokens held. If the quote is > maxBelowDsPct below it, it is SUSPECT: no exit
+  // on it, re-quote every mark tick (10 s). Exit on it only if it is still suspect after holdMs AND DexScreener liquidity or price
+  // fell >= confirmDropPct since the guard started (or LIQ_SHOCK fires) = a real rug. If DexScreener catches up (gap back under
+  // maxBelowDsPct) the quote is no longer suspect and the normal exits run. After maxGuardMs without confirmation the quote is
+  // used, but an exit on a still-suspect quote never sets a mint/ticker rug ban. Mirrors the live Chief's guard (ACR -92% quote).
+  quoteGuard: { enabled: true, maxBelowDsPct: 30, holdMs: 60 * 1000, retryEveryMs: 10 * 1000, confirmDropPct: 30, maxGuardMs: 10 * 60 * 1000, keep: 50 },
+
   shield: {
     maxSingleNonPoolHolderPct: 20,  // veto if any one non-pool holder has more than this; QI investigation 99.9%
     maxLiqDropPct: 25,              // veto if liquidity fell this much over ~15 min or 1 h (needs our own samples)
@@ -328,9 +336,9 @@ const CONFIG = {
     lpNotLockedMin: 30          // fresh pools whose LP is verifiably NOT locked/burned (re-checked after 30 min)
   },
   test: {
-    id: 'flow-2026-12-06',
+    id: 'exits-2026-12-07',       // 7 Dec 2026 (t45u): new window because exits changed (quote guard, breakout/fresh exits, flush off)
     days: 7,                      // flagged complete after 7 days; the desk does NOT stop by itself
-    strategies: ['flush', 'fresh', 'breakout']
+    strategies: ['fresh', 'breakout']
   },
 
   strategies: {
@@ -341,7 +349,10 @@ const CONFIG = {
       enabled: false, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3 // 6 Dec 2026: 0.25 -> 0.05 SOL (paused; negative expectancy, not re-enabled)
     },
     flush: {
-      enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 6 Dec 2026: 0.25 -> 0.05 SOL (~2.5–3% of the 2 SOL start; one rug no longer wipes the week)
+      // 7 Dec 2026 (t45u): DISABLED. 0 buys in 20+ h of the flow window with every TUNER knob at its floor; its 11 earlier
+      // test trades were -12% to -19% losers and ACR (-100%, a real pool dump) was a flush buy. Code kept; the TUNER skips
+      // disabled strategies. Open flush trades (none now) would still exit under their own rules.
+      enabled: false, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 3, lossStreakPauseHours: 3, // 6 Dec 2026: 0.25 -> 0.05 SOL (~2.5–3% of the 2 SOL start; one rug no longer wipes the week)
       minAgeDays: 3,              // 6 Dec 2026: 2 -> 3 (ACR was 2.42 d and went to -100%)
       minLiquidityUsd: 80000,     // 6 Dec 2026 (t43u, evening): 100k -> 80k = the shield / pullback floor (the TUNER had pinned 100k as its loosest value)
       minDropPct: 12,             // high -> later low inside the last 60 min (own 1-min samples), or DexScreener h1 <= -12%
@@ -381,7 +392,15 @@ const CONFIG = {
       volMultiple: 5,                 // last-5-min volume >= 5x the 24 h average 5-min volume (DexScreener volume.m5 vs volume.h24 / 288)
       stopLossPct: -3,
       lockArmPct: 3, trailPoints: 2.5, // once +3% was reached, sell if P&L falls 2.5 points below its peak (also switches to 10 s quotes)
-      maxHoldMin: 180
+      // 7 Dec 2026 (t45u): first 4 breakout trades all lost (-1.73% avg): FARTBOY -1.38%, Fartcoin -1.56%, CATE -0.58% sat 180 min
+      // for nothing (peaks -0.23%, +0.74%, +0.01%), CLAUDIA hit the -3% stop in 1 min (peak -0.51%). So:
+      // - NO_PROGRESS: exit after 25 min if the peak never reached +1.5% (all three time-limit losers would have left at 25 min)
+      // - max hold 180 -> 90 min
+      // - entry confirmation: the next completed 5-min candle after the break candle must close above the breakout level
+      //   (prior high + breakMarginPct); CLAUDIA-style instant reversals no longer get bought on the spike itself.
+      noProgressMin: 25, noProgressPeakPct: 1.5,
+      maxHoldMin: 90,
+      confirmCandleMin: 5
     },
     range: {
       // Paused 30 Nov 2026 (outside data: buy-the-bottom-20% lost after costs on 7 months of big-meme prices).
@@ -515,6 +534,14 @@ const CONFIG = {
       // Once +5% was reached, sell at <= +1% rather than waiting for the +15% partial or the -10% stop.
       lockArmPct: 5, lockFloorPct: 1,
       stopLossPct: -10, maxHoldMin: 45, // if still in profit at 45 min, trail off the peak instead of a hard TIME_LIMIT (QI #2 was +21% at the cap, at its peak)
+      // 7 Dec 2026 (t45u) runner exits. Fresh winners so far: Warren +77.83% (rest peaked +116%, sold +84%), QI#2 +21.16% (cut by the
+      // 45-min clock AT its peak), UBF re-buy +23.5% -> partial at +15%, rest still running. Losers were rugs/stops, not slow fades.
+      // - after the partial the rest has NO time cap; it trails trailPoints (10) below its own peak, and runnerTrailPoints (18) once
+      //   that peak is >= runnerArmLegPct (+30% on the rest), so a runner can breathe through normal 10-15 pt pullbacks
+      // - NO_PROGRESS replaces the hard cap for flat trades: peak < +3% after 30 min -> exit (UBF #1: -1.0% at the 45-min cap,
+      //   peak -1.0%, would have left 15 min earlier). The 45-min point now only switches profitable trades to a trail.
+      noTimeCapAfterPartial: true, runnerArmLegPct: 30, runnerTrailPoints: 18,
+      noProgressMin: 30, noProgressPeakPct: 3,
       // 2 Dec 2026: cancel a fresh buy if the 2nd quote (5 s later) gives > 5% MORE tokens (price falling fast).
       // HEYCLAUDIA +30.5% -> -10.02% and INF +5.2% -> -12.72%; the fresh winner Warren was -0.03%.
       maxReQuoteTokenGainPct: 5

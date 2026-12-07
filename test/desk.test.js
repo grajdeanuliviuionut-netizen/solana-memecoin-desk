@@ -829,5 +829,5 @@ test('live config (6 Dec 2026): rug-shield overhaul sizes and limits', () => {
   assert.equal(CONFIG.shield.maxCollapsePct, 30);
   assert.equal(CONFIG.shield.minLiquidityUsd, 80000);
   assert.equal(CONFIG.shield.emergencyLiqDropPct, 40);
-  assert.equal(CONFIG.test.id, 'flow-2026-12-06');
+  assert.equal(CONFIG.test.id, 'exits-2026-12-07');
 });

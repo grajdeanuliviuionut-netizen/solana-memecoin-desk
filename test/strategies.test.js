@@ -186,14 +186,14 @@ test('fresh exits: profit lock once +5% then sell at <= +1%, -10% stop, half sol
   assert.equal(S.decideExitFresh(t(2), -10, null, FR, NOW, 6).reason, 'STOP_LOSS');
   const half = S.decideExitFresh(t(2, { peakPnlPct: 15 }), 15, null, FR, NOW, 6);
   assert.equal(half.partial, true); assert.equal(half.exit, false); // +15% takes the partial, not the lock
-  const after = t(10, { partials: [{ sol: 0.0287 }], legPeakPct: 30 });
-  assert.equal(S.decideExitFresh(after, 18, 21, FR, NOW, 6).exit, false);          // 9 points off the peak
-  assert.equal(S.decideExitFresh(after, 16, 20, FR, NOW, 6).reason, 'TRAIL_STOP'); // 10 points off
+  const after = t(10, { partials: [{ sol: 0.0287 }], legPeakPct: 25 });
+  assert.equal(S.decideExitFresh(after, 14, 16, FR, NOW, 6).exit, false);          // 9 points off the peak
+  assert.equal(S.decideExitFresh(after, 12, 15, FR, NOW, 6).reason, 'TRAIL_STOP'); // 10 points off (rest peak < +30%)
   // Still in profit at the 45-min cap: do not hard-exit (QI #2 was +21% at its peak). Trail off the peak instead.
   assert.equal(S.decideExitFresh(t(45, { peakPnlPct: 21.16 }), 21.16, null, FR, NOW, 6).exit, false);
   assert.equal(S.decideExitFresh(t(45, { peakPnlPct: 21.16 }), 11.16, null, FR, NOW, 6).reason, 'TRAIL_STOP');
   assert.equal(S.decideExitFresh(t(45, { peakPnlPct: 3 }), 0, null, FR, NOW, 6).reason, 'TIME_LIMIT');
-  assert.equal(S.decideExitFresh(t(45), -1, null, FR, NOW, 6).reason, 'TIME_LIMIT');
+  assert.equal(S.decideExitFresh(t(45), -1, null, FR, NOW, 6).reason, 'NO_PROGRESS'); // 7 Dec: peak < +3% after 30 min
   // P&L with a partial: 3 network fees, both sell amounts
   const pnl = S.tradePnl({ sizeSol: 0.05, realisedSol: 0.0287, partials: [{}] }, 0.03, 0.0001);
   assert.ok(Math.abs(pnl.pnlSol - (0.0287 + 0.03 - 0.0003 - 0.05)) < 1e-12);
@@ -233,16 +233,18 @@ async function withRangeOn(fn) {
 async function withDesk(fn, sellRatio = () => 0.996, extra = {}) {
   http._resetForTests();
   CONFIG.cost.reQuoteDelayMs = 0;
-  const prevFresh = CONFIG.strategies.fresh.enabled;
+  const prevFresh = CONFIG.strategies.fresh.enabled; const prevFlush = CONFIG.strategies.flush.enabled;
   // Tests that buy FRESH leave it on (production is on again as of 6 Dec). freshOff exercises the paused path.
   CONFIG.strategies.fresh.enabled = extra.freshOff ? false : true;
+  // FLUSH is disabled in production since 7 Dec (t45u); these desk-mechanics tests use flush trades, so it is switched on here.
+  CONFIG.strategies.flush.enabled = extra.flushOff ? false : true;
   const { Desk } = require('../src/team');
   const state = store.freshState();
   const desk = new Desk(state);
   const { f, seen } = stubFetch(Object.assign({ sellRatio }, extra));
   const real = globalThis.fetch; globalThis.fetch = f;
   const add = (mint, extra = {}) => { state.watchlist[mint] = { mint, symbol: mint.slice(0, 4), lastSeen: Date.now(), sources: [] }; state.market[mint] = { mint, symbol: mint.slice(0, 4), priceNative: 1, liquidityUsd: 3e6, pairAddress: `Pool-${mint}`, ...extra }; };
-  try { await fn({ desk, state, add, seen }); } finally { CONFIG.strategies.fresh.enabled = prevFresh; globalThis.fetch = real; }
+  try { await fn({ desk, state, add, seen }); } finally { CONFIG.strategies.fresh.enabled = prevFresh; CONFIG.strategies.flush.enabled = prevFlush; globalThis.fetch = real; }
 }
 
 test('wallet: the four strategies share ONE paper wallet; sizes, cost caps and results are per strategy', async () => {
@@ -383,8 +385,8 @@ test('fresh in the desk: half sold at +15% with its own quote, the rest trails a
     const t = state.openTrades[0];
     assert.equal(t.partials.length, 1);
     assert.equal(BigInt(t.tokensLeftRaw) * 2n, BigInt(t.tokensRaw));
-    ratio = 1.3; await desk.runMark();   // rest peaks
-    ratio = 1.15; await desk.runMark();  // rest falls 15 points -> TRAIL_STOP
+    ratio = 1.35; await desk.runMark();  // rest peaks at +35% (runner: trail 18 points)
+    ratio = 1.15; await desk.runMark();  // rest falls 20 points -> TRAIL_STOP
     assert.equal(state.openTrades.length, 0);
     const c = state.closedTrades[state.closedTrades.length - 1];
     assert.equal(c.exitReason, 'TRAIL_STOP');
@@ -449,13 +451,16 @@ test('signals: entry-rule passes are counted per strategy (scan passes + new epi
   }));
 });
 
-test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, never touches size, cost caps or risk', async () => {
+test('TUNER per strategy: own floors/ceilings, waits 3 h after the test start, never touches size, cost caps or risk', async (tc) => {
+  const prevFlushOn = CONFIG.strategies.flush.enabled; CONFIG.strategies.flush.enabled = true; // flush is off in production since 7 Dec
+  tc.after(() => { CONFIG.strategies.flush.enabled = prevFlushOn; });
   const { Desk } = require('../src/team');
   const snapEntry = tuner.snapshot(CONFIG.entry, CONFIG.tuner.knobs);
   const snaps = Object.fromEntries(Object.entries(CONFIG.tuner.strategyKnobs).map(([k, kn]) => [k, tuner.snapshot(CONFIG.strategies[k], kn)]));
   try {
     const state = store.freshState();
     const desk = new Desk(state);
+    state.test.strategies = ['flush', 'fresh', 'breakout']; // flush left the window on 7 Dec; this test covers its knobs
     const t0 = state.test.startedAt;
     desk.runTuner(t0 + 60 * MIN); // 1 h in: hold for everyone
     assert.equal(CONFIG.strategies.flush.minDropPct, 12);
@@ -736,7 +741,7 @@ test('TUNER: one-shot flush reset puts its knobs back on the written rules; flus
     // tightening judged only on trades after the cycle-2 deploy: 2 old losers + 1 new winner -> hold, knobs unchanged
     const gate = Date.parse('2026-12-06T12:00:00Z'); const now = gate + 14 * 3600e3;
     const tr = (pct, at) => ({ strategy: 'flush', openedAt: at, closedAt: at + 60e3, pnlPct: pct, pnlSol: pct / 1000, symbol: 'X', mint: 'F' + at });
-    state.test.startedAt = gate;
+    state.test.startedAt = gate; state.test.strategies = ['flush', 'fresh', 'breakout'];
     state.tuner.byStrategy.flush.overrides = {}; for (const kb of fk) tuner.setPath(CONFIG.strategies.flush, kb.path, kb.min);
     state.closedTrades.push(tr(-0.83, gate - 5.5 * 3600e3), tr(-7.31, gate - 1.8 * 3600e3), tr(4.58, gate + 4.6 * 3600e3));
     desk.runTuner(now);
