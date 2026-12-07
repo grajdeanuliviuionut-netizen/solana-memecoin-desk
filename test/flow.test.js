@@ -56,7 +56,8 @@ test('breakout exits: -3% stop, trailing stop 2.5 points below the peak once +3%
   assert.equal(S.decideExitBreakout(t(5, { peakPnlPct: 8 }), 5.6, B, NOW, 6).exit, false);          // 2.4 below the peak
   assert.equal(S.decideExitBreakout(t(5, { peakPnlPct: 8 }), 5.5, B, NOW, 6).reason, 'TRAIL_STOP'); // 2.5 below
   assert.equal(S.decideExitBreakout(t(30, { peakPnlPct: 20 }), 17.4, B, NOW, 6).reason, 'TRAIL_STOP');
-  assert.equal(S.decideExitBreakout(t(181), 1, B, NOW, 6).reason, 'TIME_LIMIT');
+  assert.equal(S.decideExitBreakout(t(91, { peakPnlPct: 2 }), 1, B, NOW, 6).reason, 'TIME_LIMIT'); // 7 Dec: cap 180 -> 90 min
+  assert.equal(S.decideExitBreakout(t(89, { peakPnlPct: 2 }), 1, B, NOW, 6).exit, false);
   assert.equal(S.decideExitBreakout(t(10, { quoteFailures: 6 }), 1, B, NOW, 6).reason, 'QUOTE_FAILED');
   assert.equal(B.sizeSol, 0.05); assert.equal(B.enabled, true);
 });

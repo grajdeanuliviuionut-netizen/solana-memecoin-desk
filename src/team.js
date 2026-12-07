@@ -21,11 +21,11 @@ const ROSTER = {
   SCOUT:       { title: 'Scout (discovery)', job: 'Every 15 min discovers Solana coins from DexScreener (token profiles, boosts and search), keeps a watch list of up to 300 base-token mints, drops coins unseen for 6 h. Discovery adds venue-name searches (raydium, meteora, orca, pumpswap...) for established coins. Every 2 min it reads DexScreener profiles, boosts, a short search and ONE GeckoTerminal 5-min trending page (pages rotate; a 429 only skips that page) for the FRESH watch list, resolving every mint-only profile row (still runs while FRESH buying is paused). Per-coin prices come from DexScreener. GeckoTerminal hourly candles are a non-blocking RANGE fallback only, and RANGE is paused.' },
   MARKET:      { title: 'Market Data', job: 'Every 60 s pulls DexScreener for all watched mints (30 per call), keeps the deepest SOL pair and its own 1-min price history (3 h).' },
   TREND:       { title: 'Trend Analyst', job: 'Checks the universe (liquidity, age, volume) and the trend rules (h24, h6).' },
-  BOUNCE:      { title: 'Setup Detector', job: 'Runs the four test strategies on every coin: pullback (4-16% pullback with a bounce), flush rebound, big-coin range and fresh pools. Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
+  BOUNCE:      { title: 'Setup Detector', job: 'Runs the test strategies on every coin: pullback, flush rebound and big-coin range (all three paused), fresh pools and breakout (a break arms a pending entry; the next completed 5-min candle must close above the breakout level before the buy). Counts each strategy\'s signals and tags the strategy on the trade. Momentum continuation is retired.' },
   RISK:        { title: 'Risk Manager', job: 'Coin hygiene (6 h re-trade, 3 d after stop loss, mint/ticker rug bans) and SHARED account limits (max 3 open, max SOL in trades, daily stop, REVIEW NEEDED below the review balance) plus each strategy\'s own 3-loss / 3-h pause.' },
   SAFETY:      { title: 'Safety Officer', job: 'RugCheck first (mint & freeze revoked, not rugged, top-10 holders without pools <= 35%). If RugCheck fails, the same facts are read from Solana public RPC, skipping off-curve (PDA) owners. Then the universal rug shield: single non-pool holder cap, falling liquidity, h1/h6 collapse, min age and liquidity. If both fail, veto.' },
   COST:        { title: 'Cost Checker', job: 'Jupiter buy quote for the strategy\'s size then a sell quote for those tokens, right before the paper buy; vetoes if the round trip exceeds the strategy cap or if price impact is above the shield limit.' },
-  EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks open trades (15 s default, 10 s once a trade is at or past +2.5%), applies after-cost exits including an emergency sell if liquidity drops sharply, books paper sells.' },
+  EXECUTOR:    { title: 'Paper Executor & Exit Monitor', job: 'Books paper buys at the real Jupiter quote, marks open trades (15 s default, 10 s once a trade is at or past +2.5%), applies after-cost exits including an emergency sell if liquidity drops sharply, books paper sells. QUOTE GUARD: a sell quote more than 30% below the DexScreener-implied value is not sold into; it re-quotes every 10 s and exits on it only if, after 60 s, DexScreener liquidity/price also confirm the drop (no rug ban from an unconfirmed quote).' },
   PERFORMANCE: { title: 'Performance Reviewer', job: 'Once per UTC day reviews closed trades and writes plain-English suggestions with numbers. Never changes the CONFIG itself.' },
   TUNER:       { title: 'Tuner', job: 'Once an hour, per strategy: loosens that strategy\'s entry knobs one step if it has had no paper buy in 3 hours, and, since 6 Dec 2026 (t43u), never tightens (every ceiling is the written rule). Each strategy has its own steps and floors. Never touches risk, safety, cost caps, trade size or paper mode.' }
 };
@@ -118,14 +118,18 @@ class Desk {
   startTest(now) {
     const s = this.state;
     let legacy = 0;
-    for (const t of s.closedTrades.concat(s.openTrades)) if (!t.legacy) { t.legacy = true; t.legacyNote = 'before test ' + CONFIG.test.id; legacy++; }
+    for (const t of s.closedTrades) if (!t.legacy) { t.legacy = true; t.legacyNote = 'before test ' + CONFIG.test.id; legacy++; }
+    // Open trades are NOT made legacy (that would switch them to the old pullback exits). They finish under their own
+    // strategy's (current) exits, are tagged carriedOver, and stay out of the new window (opened before it started).
+    let carried = 0;
+    for (const t of s.openTrades) if (!t.legacy && !t.carriedOver) { t.carriedOver = s.test ? s.test.id : 'pre-test'; carried++; }
     s.test = { id: CONFIG.test.id, startedAt: now, days: CONFIG.test.days, strategies: CONFIG.test.strategies.slice() };
     s.strategyRisk = {}; s.signals = {}; s.signalsHourly = [];
     s.risk.consecutiveLosses = 0; s.risk.cooldownUntil = 0; // the loss-streak pause is now per strategy
     s.risk.dayPnlSol = 0; // a new test window gets a clean daily stop; earlier closed P&L stays in the wallet and history
     this.pendingTestStart = false;
-    this.say('CHIEF', `${CONFIG.test.days}-day test ${CONFIG.test.id} started: ${CONFIG.test.strategies.join(', ')} on ONE ${CONFIG.paper.startBalanceSol} SOL paper wallet (balance now ${R.r4(s.balanceSol)} SOL). Shared limits: max ${CONFIG.risk.maxOpenTrades} open, ${CONFIG.risk.maxSolInTrades} SOL in trades, ${CONFIG.risk.dailyLossLimitSol} SOL daily stop, REVIEW NEEDED below ${CONFIG.risk.reviewBalanceSol} SOL. Earlier trades stay in history (${legacy} tagged legacy) and are left out of this window.`,
-      { test: s.test, legacyTrades: legacy }, 'info');
+    this.say('CHIEF', `${CONFIG.test.days}-day test ${CONFIG.test.id} started: ${CONFIG.test.strategies.join(', ')} on ONE ${CONFIG.paper.startBalanceSol} SOL paper wallet (balance now ${R.r4(s.balanceSol)} SOL). Shared limits: max ${CONFIG.risk.maxOpenTrades} open, ${CONFIG.risk.maxSolInTrades} SOL in trades, ${CONFIG.risk.dailyLossLimitSol} SOL daily stop, REVIEW NEEDED below ${CONFIG.risk.reviewBalanceSol} SOL. Earlier trades stay in history (${legacy} tagged legacy) and are left out of this window.${carried ? ` ${carried} open trade(s) carried over: they finish under their strategy's current exits and are not counted in this window.` : ''}`,
+      { test: s.test, legacyTrades: legacy, carriedOver: carried }, 'info');
   }
 
   stratRisk(k, now = Date.now()) {
@@ -751,9 +755,14 @@ class Desk {
           if (r.pass) byStrat.flush.push(mk('flush', mint, r));
         }
         if (on('breakout')) {
-          const r = S.checkBreakout(m, s.history[mint], CONFIG.strategies.breakout, now); note('breakout', r);
+          const bc = CONFIG.strategies.breakout;
+          const r = S.checkBreakout(m, s.history[mint], bc, now); note('breakout', r);
           if (r.stage !== 'universe') univ.breakout++;
-          if (r.pass) byStrat.breakout.push(mk('breakout', mint, r));
+          const pend = s.breakoutPending || (s.breakoutPending = {});
+          const st = S.stepBreakoutConfirm(pend[mint] || null, r, s.history[mint], now, bc);
+          if (st.pending) pend[mint] = st.pending; else delete pend[mint];
+          if (st.event) this.noteBreakoutConfirm(mint, m, st, now);
+          if (st.signal) byStrat.breakout.push(mk('breakout', mint, st.signal));
         }
         if (on('range')) {
           const r = S.checkRange(m, s.history[mint], this.rangeFor(mint, now), CONFIG.strategies.range, now); note('range', r);
@@ -1234,9 +1243,49 @@ class Desk {
     this.save();
   }
 
+  // BREAKOUT confirmation bookkeeping: counters for /api/status and a chat line per event.
+  noteBreakoutConfirm(mint, m, st, now) {
+    const s = this.state;
+    const bc = s.breakoutConfirm || (s.breakoutConfirm = { armed: 0, confirmed: 0, failed: 0, expired: 0, dropped: 0, recent: [] });
+    bc[st.event] = (bc[st.event] || 0) + 1;
+    const sym = (m && m.symbol) || mint.slice(0, 6);
+    const p = st.pending || {};
+    const text = st.event === 'armed' ? `${sym}: breakout armed (${p.reason}); buys only if the 5-min candle ending ${new Date(p.confirmAt).toISOString().slice(11, 16)} UTC closes above ${Number(p.level).toPrecision(4)}.`
+      : st.event === 'confirmed' ? `${sym}: ${st.signal.reason}.`
+      : `${sym}: breakout ${st.event}${st.note ? ' – ' + st.note : ''}; no buy.`;
+    bc.recent.unshift({ at: new Date(now).toISOString(), mint, symbol: sym, event: st.event, note: st.event === 'confirmed' ? st.signal.reason : (st.note || (p.reason || null)) });
+    if (bc.recent.length > 30) bc.recent.length = 30;
+    this.say('BOUNCE', text, { mint, event: st.event }, st.event === 'confirmed' ? 'approve' : 'info', 'CHIEF');
+  }
+
+  // QUOTE GUARD bookkeeping: counters + recent events for /api/status, a chat line and a [quote-guard] log line.
+  noteQuoteGuard(t, g, quoteSol, dsSol, now, where = 'mark') {
+    if (!g || !g.event) return;
+    const s = this.state;
+    const qg = s.quoteGuard || (s.quoteGuard = { start: 0, cleared: 0, confirmed: 0, unconfirmed: 0, timeout: 0, partialSkipped: 0, recent: [] });
+    qg[g.event] = (qg[g.event] || 0) + 1;
+    const ev = { at: new Date(now).toISOString(), tradeId: t.id, symbol: t.symbol, mint: t.mint, event: g.event, where,
+      quoteSol: R.r4(quoteSol), dsImpliedSol: R.r4(dsSol), gapPct: R.r2(g.gapPct), heldSec: g.heldMs != null ? Math.round(g.heldMs / 1000) : null,
+      checks: g.checks || null, liqDropPct: g.liqDropPct ?? null, priceDropPct: g.priceDropPct ?? null };
+    qg.recent.unshift(ev);
+    const keep = (CONFIG.quoteGuard && CONFIG.quoteGuard.keep) || 50;
+    if (qg.recent.length > keep) qg.recent.length = keep;
+    const txt = {
+      start: `quote ${R.r4(quoteSol)} SOL is ${R.r2(-g.gapPct)}% below the DexScreener-implied ${R.r4(dsSol)} SOL – suspect, not selling into it; re-quoting every 10 s for up to 60 s`,
+      cleared: `quote back in line with DexScreener (${R.r2(g.gapPct)}%) after ${ev.heldSec} s – normal exits resume`,
+      confirmed: `still ${R.r2(-g.gapPct)}% below after ${ev.heldSec} s and DexScreener confirms (liquidity -${ev.liqDropPct ?? 'n/a'}%, price -${ev.priceDropPct ?? 'n/a'}%${g.shock ? ', LIQ_SHOCK' : ''}) – real drop, exits run on the quote`,
+      unconfirmed: `still ${R.r2(-g.gapPct)}% below after ${ev.heldSec} s but DexScreener price/liquidity are healthy – holding, not selling into a bad quote`,
+      timeout: `still ${R.r2(-g.gapPct)}% below after ${ev.heldSec} s with no DexScreener confirmation – quote now used, but no rug ban if it exits on it`,
+      partialSkipped: `partial-sell quote ${R.r4(quoteSol)} SOL is ${R.r2(-g.gapPct)}% below DexScreener – partial skipped this mark`
+    }[g.event] || g.event;
+    console.log(`[quote-guard] ${ev.at} ${t.symbol} ${g.event} gap=${ev.gapPct}% quote=${ev.quoteSol} ds=${ev.dsImpliedSol}`);
+    this.say('EXECUTOR', `QUOTE_GUARD ${t.symbol}: ${txt}.`, ev, g.event === 'confirmed' || g.event === 'timeout' ? 'error' : 'info');
+  }
+
   // Once current P&L or peak is >= +2.5% (or the strategy's profit lock is armed), quote every 10 s.
   // Other open trades stay on the 15 s gap. The tick itself is 10 s (CONFIG.schedule.markEveryMs).
   needsFastMark(t) {
+    if (t.quoteGuard) return true; // suspect quote: re-quote every tick (10 s)
     const minPct = CONFIG.schedule.fastMarkMinPct != null ? CONFIG.schedule.fastMarkMinPct : 2.5;
     const pnl = Number.isFinite(t.pnlPct) ? t.pnlPct : null;
     const peak = Number.isFinite(t.peakPnlPct) ? t.peakPnlPct : null;
@@ -1271,6 +1320,15 @@ class Desk {
         let pnlPct = null; let legPct = null;
         if (res.ok && res.data && res.data.outAmount) {
           const sol = Number(res.data.outAmount) / 1e9;
+          // QUOTE GUARD: compare with the DexScreener-implied value before the quote can drive any exit or mark.
+          const mk = s.market[t.mint];
+          const dsOk = mk && !mk.stale;
+          const dsSol = dsOk ? S.dsImpliedSol(t, mk.priceNative, left) : null;
+          const g = S.quoteGuardStep(t, { quoteSol: sol, dsSol, dsPrice: dsOk ? mk.priceNative : null, dsLiq: dsOk ? mk.liquidityUsd : null, shockExit: shock.exit, now }, CONFIG.quoteGuard || {});
+          this.noteQuoteGuard(t, g, sol, dsSol, now);
+          if (g.action === 'hold') { t.lastMarkQuoteAt = now; t.suspectQuoteSol = sol; t.quoteFailures = 0; continue; }
+          t.suspectQuote = g.action === 'accept'; // exit on an unconfirmed suspect quote -> no rug ban
+          if (g.action === 'confirm') t.quoteGuardConfirmed = true;
           const p = S.tradePnl(t, sol, fee);
           t.lastQuoteSol = sol; t.lastQuoteAt = now; t.lastMarkQuoteAt = now; t.pnlSol = p.pnlSol; t.pnlPct = p.pnlPct; t.quoteFailures = 0;
           pnlPct = p.pnlPct;
@@ -1327,6 +1385,13 @@ class Desk {
       return;
     }
     const sol = Number(res.data.outAmount) / 1e9;
+    const mk = this.state.market[t.mint];
+    const dsSol = mk && !mk.stale ? S.dsImpliedSol(t, mk.priceNative, part) : null;
+    const qc = CONFIG.quoteGuard || {};
+    if (qc.enabled && dsSol > 0 && (sol / dsSol - 1) * 100 < -qc.maxBelowDsPct) {
+      this.noteQuoteGuard(t, { event: 'partialSkipped', gapPct: (sol / dsSol - 1) * 100 }, sol, dsSol, now, 'partial');
+      return;
+    }
     t.partials = (t.partials || []).concat([{ at: now, tokensRaw: part, sol, feeSol: fee, note: ex.note }]);
     t.realisedSol = (t.realisedSol || 0) + sol;
     t.tokensLeftRaw = rest;
@@ -1360,12 +1425,14 @@ class Desk {
     const mem = s.coinMemory[t.mint] || (s.coinMemory[t.mint] = {});
     mem.lastTradeAt = now;
     if (ex.reason === 'STOP_LOSS') mem.stopLossAt = now;
-    if (R.recordRugBan(s, Object.assign({}, t, { pnlPct: p.pnlPct, pnlSol: p.pnlSol, exitReason: ex.reason, exitNote: ex.note }), now, CONFIG.entry)) {
+    if (t.suspectQuote) {
+      this.say('CHIEF', `No rug ban for ${t.symbol || t.mint}: it exited on a Jupiter quote the QUOTE GUARD still flagged as suspect (DexScreener never confirmed the drop).`, { mint: t.mint, reason: ex.reason }, 'info');
+    } else if (R.recordRugBan(s, Object.assign({}, t, { pnlPct: p.pnlPct, pnlSol: p.pnlSol, exitReason: ex.reason, exitNote: ex.note }), now, CONFIG.entry)) {
       this.say('CHIEF', `Rug ban: ${t.symbol || t.mint} (${ex.reason}, ${R.r2(p.pnlPct)}%). This mint is banned for good; ticker ${(t.symbol || '').toUpperCase() || 'n/a'} is banned for ${CONFIG.entry.rugBanSymbolDays} days.`, { mint: t.mint, symbol: t.symbol, reason: ex.reason, pnlPct: R.r2(p.pnlPct) }, 'info');
     }
     const strat = S.strategyOf(t);
     let paused = false;
-    if (!t.legacy) {
+    if (!t.legacy && !t.carriedOver) {
       const sr = this.stratRisk(strat, now);
       sr.dayPnlSol += p.pnlSol;
       paused = S.bookStrategyLoss(sr, p.pnlSol, this.stratCfg(strat), now);
@@ -1407,7 +1474,11 @@ class Desk {
       const since = s.test ? s.test.startedAt : 0;
       const actions = [];
       for (const k of (s.test && s.test.strategies) || CONFIG.test.strategies) {
-        if (!CONFIG.strategies[k] || !CONFIG.strategies[k].enabled) continue;
+        if (!CONFIG.strategies[k] || !CONFIG.strategies[k].enabled) {
+          const r0 = k !== 'pullback' && s.tuner.byStrategy && s.tuner.byStrategy[k];
+          if (r0 && r0.lastAction !== 'disabled') { r0.lastAction = 'disabled'; r0.lastReason = 'strategy disabled – the TUNER does not loosen or tighten it'; r0.lastRunAt = new Date(now).toISOString(); }
+          continue;
+        }
         const isPb = k === 'pullback';
         const knobs = isPb ? CONFIG.tuner.knobs : (CONFIG.tuner.strategyKnobs || {})[k];
         const target = isPb ? CONFIG.entry : CONFIG.strategies[k];
@@ -1620,7 +1691,8 @@ class Desk {
         sizeSol: t.sizeSol, liveSellQuoteSol: R.r4(t.lastQuoteSol), lastQuoteAt: new Date(t.lastQuoteAt).toISOString(),
         pnlSol: R.r4(t.pnlSol), pnlPct: R.r2(t.pnlPct), peakPnlPct: R.r2(t.peakPnlPct), quoteFailures: t.quoteFailures,
         roundTripCostPct: t.entry && t.entry.roundTripCostPct, strategy: t.strategy || (t.entry && t.entry.strategy) || 'pullback', approvedBy: t.approvedBy,
-        legacy: Boolean(t.legacy), partials: (t.partials || []).length, realisedSol: R.r4(t.realisedSol || 0)
+        legacy: Boolean(t.legacy), partials: (t.partials || []).length, realisedSol: R.r4(t.realisedSol || 0),
+        carriedOver: t.carriedOver || null, quoteGuard: t.quoteGuard ? { sinceIso: new Date(t.quoteGuard.since).toISOString(), checks: t.quoteGuard.checks, firstGapPct: t.quoteGuard.firstGapPct } : null
       })),
       teamChat: s.chat.slice(-CONFIG.team.chatShow).reverse(),
       agents: Object.values(s.agents),
@@ -1643,6 +1715,10 @@ class Desk {
       strategyShared: this.lastShared || null,
       lastScan: s.lastScan || null,
       tradeFlow: this.tradeFlow(now),
+      quoteGuard: Object.assign({ config: CONFIG.quoteGuard || null, active: s.openTrades.filter((t) => t.quoteGuard).map((t) => ({ id: t.id, symbol: t.symbol, sinceIso: new Date(t.quoteGuard.since).toISOString(), checks: t.quoteGuard.checks, firstGapPct: t.quoteGuard.firstGapPct, accepted: Boolean(t.quoteGuard.accepted) })) },
+        s.quoteGuard || { start: 0, cleared: 0, confirmed: 0, unconfirmed: 0, timeout: 0, partialSkipped: 0, recent: [] }),
+      breakoutConfirm: Object.assign({ confirmCandleMin: CONFIG.strategies.breakout.confirmCandleMin || null, pending: Object.entries(s.breakoutPending || {}).map(([mint, p]) => ({ mint, symbol: s.market[mint] && s.market[mint].symbol, level: p.level, confirmAtIso: new Date(p.confirmAt).toISOString() })) },
+        s.breakoutConfirm || { armed: 0, confirmed: 0, failed: 0, expired: 0, dropped: 0, recent: [] }),
       freshScout: s.freshScout || null, // last FRESH scout run: GT page, pools seen, canonical graduates added, skips
       freshAudit: (() => { const a = this.freshAuditStatus(now); return { sizeSol: a.sizeSol, enforce: a.enforce, enforceAfter: a.enforceAfter, active: a.active, count: a.count, entries: a.entries.slice(-10).reverse() }; })(),
       config: CONFIG

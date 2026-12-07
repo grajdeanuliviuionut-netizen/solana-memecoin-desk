@@ -228,7 +228,8 @@ function decideExitFlush(trade, pnlPct, cfg, now, maxQuoteFailures) {
   return { exit: false, reason: null };
 }
 
-// BREAKOUT: hard stop, then a trailing stop once the peak reaches lockArmPct; hard time cap.
+// BREAKOUT: hard stop, then a trailing stop once the peak reaches lockArmPct; early NO_PROGRESS exit when the peak
+// never reached noProgressPeakPct within noProgressMin; hard time cap.
 function decideExitBreakout(trade, pnlPct, cfg, now, maxQuoteFailures) {
   const heldMin = (now - trade.openedAt) / MIN;
   if ((trade.quoteFailures || 0) >= maxQuoteFailures) return { exit: true, reason: 'QUOTE_FAILED', note: `${trade.quoteFailures} sell quotes failed in a row – closing at last good quote` };
@@ -237,6 +238,9 @@ function decideExitBreakout(trade, pnlPct, cfg, now, maxQuoteFailures) {
   const peak = Math.max(isNum(trade.peakPnlPct) ? trade.peakPnlPct : pnlPct, pnlPct);
   if (peak >= cfg.lockArmPct && pnlPct <= peak - cfg.trailPoints) {
     return { exit: true, reason: 'TRAIL_STOP', note: `peak +${r2(peak)}% (>= +${cfg.lockArmPct}%), now ${r2(pnlPct)}% is ${r2(peak - pnlPct)} points below it (trail ${cfg.trailPoints})` };
+  }
+  if (isNum(cfg.noProgressMin) && isNum(cfg.noProgressPeakPct) && heldMin >= cfg.noProgressMin && peak < cfg.noProgressPeakPct) {
+    return { exit: true, reason: 'NO_PROGRESS', note: `held ${r2(heldMin)} min, peak ${r2(peak)}% never reached +${cfg.noProgressPeakPct}% (now ${r2(pnlPct)}%)` };
   }
   if (heldMin >= cfg.maxHoldMin) return { exit: true, reason: 'TIME_LIMIT', note: `held ${r2(heldMin)} min >= ${cfg.maxHoldMin} min` };
   return { exit: false, reason: null };
@@ -269,11 +273,21 @@ function decideExitFresh(trade, pnlPct, legPct, cfg, now, maxQuoteFailures) {
     }
     if (pnlPct <= cfg.stopLossPct) return { exit: true, reason: 'STOP_LOSS', note: `P&L ${r2(pnlPct)}% <= ${cfg.stopLossPct}%` };
     if (pnlPct >= cfg.partialAtPct) return { exit: false, partial: true, reason: 'PARTIAL_TP', note: `P&L ${r2(pnlPct)}% >= +${cfg.partialAtPct}%: selling half` };
+    // No progress (replaces most of the hard 45-min cap): peak still under noProgressPeakPct after noProgressMin.
+    const peak0 = Math.max(isNum(trade.peakPnlPct) ? trade.peakPnlPct : pnlPct, pnlPct);
+    if (isNum(cfg.noProgressMin) && isNum(cfg.noProgressPeakPct) && heldMin >= cfg.noProgressMin && peak0 < cfg.noProgressPeakPct) {
+      return { exit: true, reason: 'NO_PROGRESS', note: `held ${r2(heldMin)} min, peak ${r2(peak0)}% never reached +${cfg.noProgressPeakPct}% (now ${r2(pnlPct)}%)` };
+    }
   } else if (isNum(legPct)) {
     const peak = Math.max(isNum(trade.legPeakPct) ? trade.legPeakPct : legPct, legPct);
     if (legPct <= cfg.stopLossPct) return { exit: true, reason: 'STOP_LOSS', note: `rest ${r2(legPct)}% <= ${cfg.stopLossPct}%` };
-    if (legPct <= peak - cfg.trailPoints) return { exit: true, reason: 'TRAIL_STOP', note: `rest ${r2(legPct)}% is ${r2(peak - legPct)} points below its peak ${r2(peak)}% (trail ${cfg.trailPoints})` };
+    // Runner: once the rest is >= runnerArmLegPct above its cost, trail it runnerTrailPoints (wider) instead of trailPoints.
+    const runner = isNum(cfg.runnerArmLegPct) && isNum(cfg.runnerTrailPoints) && peak >= cfg.runnerArmLegPct;
+    const trail = runner ? cfg.runnerTrailPoints : cfg.trailPoints;
+    if (legPct <= peak - trail) return { exit: true, reason: 'TRAIL_STOP', note: `rest ${r2(legPct)}% is ${r2(peak - legPct)} points below its peak ${r2(peak)}% (trail ${trail}${runner ? ', runner' : ''})` };
   }
+  // After the partial the rest is governed only by its own stop and trail (no time cap), so runners are not cut by the clock.
+  if (partialDone && cfg.noTimeCapAfterPartial) return { exit: false, reason: null };
   if (heldMin >= cfg.maxHoldMin) {
     // Still in profit at the cap (QI #2: +21.16% at its peak after 45 min): trail off the peak, don't hard-exit.
     if (isNum(pnlPct) && pnlPct > 0) {
@@ -285,6 +299,83 @@ function decideExitFresh(trade, pnlPct, legPct, cfg, now, maxQuoteFailures) {
     return { exit: true, reason: 'TIME_LIMIT', note: `held ${r2(heldMin)} min >= ${cfg.maxHoldMin} min` };
   }
   return { exit: false, reason: null };
+}
+
+// ---------- BREAKOUT entry confirmation ----------
+// A break arms a pending entry; the NEXT completed confirmCandleMin candle after the break candle must close above the
+// breakout level (prior high x (1 + breakMarginPct)). Close = last own price sample inside that candle.
+// Returns { pending, signal, event } – pending: state to keep (null = drop), signal: a passing result to buy on.
+function stepBreakoutConfirm(pending, res, history, now, cfg) {
+  const cMin = cfg.confirmCandleMin;
+  if (!isNum(cMin) || cMin <= 0) return { pending: null, signal: res && res.pass ? res : null, event: null };
+  const cMs = cMin * MIN;
+  if (pending) {
+    if (res && res.stage === 'universe') return { pending: null, signal: null, event: 'dropped', note: res.reason };
+    if (now < pending.confirmAt) return { pending, signal: null, event: null };
+    let close = null; let closeTs = null;
+    for (const [ts, p] of history || []) if (ts > pending.confirmAt - cMs && ts <= pending.confirmAt && isNum(p) && (closeTs === null || ts >= closeTs)) { close = p; closeTs = ts; }
+    if (close === null) {
+      if (now >= pending.confirmAt + cMs) return { pending: null, signal: null, event: 'expired', note: 'no price sample in the confirmation candle' };
+      return { pending, signal: null, event: null };
+    }
+    const pct = (close / pending.level - 1) * 100;
+    const numbers = Object.assign({}, pending.numbers, { level: pending.level, confirmClose: close, confirmAbovePct: r2(pct), armedAt: new Date(pending.armedAt).toISOString() });
+    if (close > pending.level) {
+      return { pending: null, event: 'confirmed', signal: { pass: true, stage: 'signal', reason: `breakout confirmed: ${cMin}-min candle closed ${r2(pct)}% above the breakout level (${pending.reason})`, numbers } };
+    }
+    return { pending: null, signal: null, event: 'failed', note: `${cMin}-min candle closed ${r2(pct)}% vs the breakout level`, numbers };
+  }
+  if (!res || !res.pass || !isNum(res.numbers && res.numbers.priorHigh)) return { pending: null, signal: null, event: null };
+  const level = res.numbers.priorHigh * (1 + cfg.breakMarginPct / 100);
+  const breakCandleEnd = Math.ceil(now / cMs) * cMs;
+  return { pending: { armedAt: now, level, confirmAt: breakCandleEnd + cMs, reason: res.reason, numbers: res.numbers }, signal: null, event: 'armed' };
+}
+
+// ---------- QUOTE GUARD (paper exits) ----------
+// What the DexScreener price says the held tokens are worth, scaled from the entry (sizeSol bought tokensRaw at
+// entry.priceNative), so token decimals are not needed. null when anything is missing.
+function dsImpliedSol(trade, priceNow, heldRaw) {
+  const p0 = Number(trade && trade.entry && trade.entry.priceNative);
+  const total = Number(trade && trade.tokensRaw);
+  const held = Number(heldRaw != null ? heldRaw : (trade && (trade.tokensLeftRaw || trade.tokensRaw)));
+  const p = Number(priceNow);
+  if (!(p0 > 0 && p > 0 && total > 0 && held > 0 && trade.sizeSol > 0)) return null;
+  return trade.sizeSol * (held / total) * (p / p0);
+}
+
+// One mark: a Jupiter sell quote more than maxBelowDsPct below the DexScreener-implied value is SUSPECT.
+// action: 'ok' (use the quote; event 'cleared' if a guard was running), 'hold' (do not exit on it, re-quote next tick),
+// 'confirm' (still suspect after holdMs and DexScreener liquidity/price or LIQ_SHOCK confirm the drop: real, exit on it),
+// 'accept' (still suspect after maxGuardMs without confirmation: use the quote, but an exit on it never sets a rug ban).
+// Mutates trade.quoteGuard.
+function quoteGuardStep(trade, o, cfg) {
+  const gapPct = isNum(o.dsSol) && o.dsSol > 0 && isNum(o.quoteSol) ? (o.quoteSol / o.dsSol - 1) * 100 : null;
+  const suspect = Boolean(cfg && cfg.enabled) && gapPct !== null && gapPct < -cfg.maxBelowDsPct;
+  const g = trade.quoteGuard;
+  if (!suspect) {
+    if (g) { delete trade.quoteGuard; return { action: 'ok', event: 'cleared', gapPct, heldMs: o.now - g.since, checks: g.checks }; }
+    return { action: 'ok', event: null, gapPct };
+  }
+  if (!g) {
+    trade.quoteGuard = { since: o.now, checks: 1, firstGapPct: r2(gapPct), dsPriceAtStart: o.dsPrice, dsLiqAtStart: o.dsLiq, warned: false, accepted: false };
+    return { action: 'hold', event: 'start', gapPct, heldMs: 0, checks: 1 };
+  }
+  g.checks += 1; g.lastGapPct = r2(gapPct);
+  const heldMs = o.now - g.since;
+  if (g.accepted) return { action: 'accept', event: null, gapPct, heldMs, checks: g.checks };
+  if (heldMs < cfg.holdMs) return { action: 'hold', event: null, gapPct, heldMs, checks: g.checks };
+  const drop = (a, b) => (isNum(a) && isNum(b) && a > 0 ? (1 - b / a) * 100 : null);
+  const liqDrop = drop(g.dsLiqAtStart, o.dsLiq); const priceDrop = drop(g.dsPriceAtStart, o.dsPrice);
+  const confirmed = Boolean(o.shockExit) || (liqDrop !== null && liqDrop >= cfg.confirmDropPct) || (priceDrop !== null && priceDrop >= cfg.confirmDropPct);
+  if (confirmed) {
+    return { action: 'confirm', event: 'confirmed', gapPct, heldMs, checks: g.checks, liqDropPct: r2(liqDrop), priceDropPct: r2(priceDrop), shock: Boolean(o.shockExit) };
+  }
+  if (heldMs >= cfg.maxGuardMs) {
+    g.accepted = true;
+    return { action: 'accept', event: 'timeout', gapPct, heldMs, checks: g.checks, liqDropPct: r2(liqDrop), priceDropPct: r2(priceDrop) };
+  }
+  const first = !g.warned; g.warned = true;
+  return { action: 'hold', event: first ? 'unconfirmed' : null, gapPct, heldMs, checks: g.checks, liqDropPct: r2(liqDrop), priceDropPct: r2(priceDrop) };
 }
 
 // ---------- per-strategy risk (own loss streak / cooldown) ----------
@@ -430,6 +521,7 @@ function checkLpLock(info, cfg) {
 module.exports = {
   findPda, canonicalPumpSwapPool, quoteOnlyVia, freshMintFromDsPair, freshMintFromGtPool,
   encodeBase58, lpFromRugcheck, parsePumpSwapPool, burnedPct, checkLpLock,
+  stepBreakoutConfirm, dsImpliedSol, quoteGuardStep,
   TEST_STRATEGIES, strategyOf, biggestDrop, checkFlush, checkBreakout, decideExitBreakout, rangeFromCandles, lastTwoCandles, candleTurnsUp, checkRange,
   checkFresh, freshFromGtPool, tradePnl, restLegPct, splitRaw, decideExitFlush, decideExitRange, decideExitFresh,
   checkStrategyCooldown, bookStrategyLoss, inTest, testDay
