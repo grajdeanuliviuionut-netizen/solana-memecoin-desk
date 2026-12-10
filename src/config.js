@@ -385,7 +385,9 @@ const CONFIG = {
       // a right tail: without the best 3 coins (CLAUDIA +103% trade, XFEE, swarms) every threshold is -0.45% to -0.8%; and the
       // coins were picked by TODAY's liquidity (survivor bias). So this is an experiment at the normal 0.05 SOL size,
       // judged only on the new window, not a proven edge. 5x chosen over 6x for ~20% more trades at nearly the same result.
-      enabled: true, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 5, lossStreakPauseHours: 2, // win rate ~39%: 3 losses in a row is normal, so the pause needs 5
+      // Paused 10 Dec 2026: window exits-2026-12-07 kill rule met (22 trades, avg -0.34% after costs, 5 wins / 17 losses, 19 NO_PROGRESS exits; rule: >= 20 trades avg below -0.3%).
+      // Open trades still exit under the usual rules. Set enabled:true to turn it back on. Code is kept.
+      enabled: false, sizeSol: 0.05, maxRoundTripPct: 0.8, maxConsecutiveLosses: 5, lossStreakPauseHours: 2, // win rate ~39%: 3 losses in a row is normal, so the pause needs 5
       minLiquidityUsd: 250000, maxLiquidityUsd: null, minAgeDays: 5,
       minH24Pct: 0, maxH24Pct: 60,    // 24 h trend not negative; not already a vertical pump
       highWindowMin: 120, minHistoryMin: 45, breakMarginPct: 0.3, // price >= 0.3% above the highest own sample of the last 2 h (excluding the last 5 min)

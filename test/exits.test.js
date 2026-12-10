@@ -251,3 +251,10 @@ test('a new test window does not turn open trades into legacy trades (they finis
   assert.equal(desk.decideExitFor(state.openTrades[0], 2.09, null, Date.now()).exit, false); // breakout rules, not the legacy pullback exits
   assert.equal(S.inTest(state.openTrades[0], state.test), false); // not counted in the new window
 });
+
+test('breakout is paused (10 Dec 2026 kill rule); fresh stays on, rug shield untouched, exits kept for open trades', () => {
+  assert.equal(CONFIG.strategies.breakout.enabled, false);
+  assert.equal(CONFIG.strategies.fresh.enabled, true);
+  assert.equal(CONFIG.strategies.flush.enabled, false);
+  assert.equal(S.decideExitBreakout({ openedAt: NOW - 5 * MIN, quoteFailures: 0 }, -3.1, B, NOW, 6).reason, 'STOP_LOSS');
+});
